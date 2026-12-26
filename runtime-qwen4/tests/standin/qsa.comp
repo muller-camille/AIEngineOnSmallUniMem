@@ -1,0 +1,42 @@
+#version 450
+// Stand-in for qwen4_qsa.comp with 4-bit KV (same interface and cache addressing). Mode 0 writes a row whose content
+// names its layer and position. Mode 1 reads every row the real kernel would read and counts, in the layer's buffer
+// (qn_ptr): [0] rows read by decode, [1] rows of blocks that are not in memory, [2] rows with another row's data,
+// [3] rows that could not be written; [4..6] = [0..2] for prefill.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer W32 { uint v[]; };
+layout(push_constant) uniform PC {
+    uint64_t qg_ptr, k_ptr, v_ptr, qn_ptr, kn_ptr, kv_ptr, out_ptr, idx_ptr, pos_ptr;
+    uint n_sel, mode;
+    float rope_theta;
+    uint64_t sel_ptr;
+    uint sel_stride, pad0;
+    uint64_t kv_map_ptr, rope_pos_ptr;
+} pc;
+uint want(uint layer, uint p, uint i) { return (p * 2654435761u) ^ (layer << 24) ^ (i * 40503u); }
+void main() {
+    const uint tid = gl_LocalInvocationID.x, pos = W32(pc.pos_ptr).v[0], layer = W32(pc.kn_ptr).v[0];
+    W32 st = W32(pc.qn_ptr), map = W32(pc.kv_map_ptr);
+    if (pc.mode == 0u) {
+        if (gl_WorkGroupID.x != 16u) return;
+        const uint p = pos + gl_WorkGroupID.y, s = map.v[p >> 2];
+        if (s == 0xFFFFFFFFu) { if (tid == 0u) atomicAdd(st.v[3], 1u); return; }
+        W32 row = W32(pc.kv_ptr + uint64_t(s * 4u + (p & 3u)) * 528ul);
+        for (uint i = tid; i < 132u; i += 64u) row.v[i] = want(layer, p, i);
+    } else if (pc.mode == 1u && gl_WorkGroupID.x == 0u) {
+        const uint t = pc.n_sel > 0u ? 0u : gl_WorkGroupID.y, o = pc.n_sel > 0u ? 0u : 4u;
+        W32 S = W32(pc.sel_ptr + uint64_t(t * pc.sel_stride) * 4ul);
+        const uint n = S.v[0], count = n > 0u ? n : pos + t + 1u;
+        const uint i0 = pc.n_sel > 0u ? count * gl_WorkGroupID.y / pc.n_sel : 0u;
+        const uint i1 = pc.n_sel > 0u ? count * (gl_WorkGroupID.y + 1u) / pc.n_sel : count;
+        for (uint i = i0 + tid; i < i1; i += 64u) {
+            const uint p = n > 0u ? S.v[1u + i] : i, s = map.v[p >> 2];
+            atomicAdd(st.v[o], 1u);
+            if (s == 0xFFFFFFFFu) { atomicAdd(st.v[o + 1u], 1u); continue; }
+            W32 row = W32(pc.kv_ptr + uint64_t(s * 4u + (p & 3u)) * 528ul);
+            if (row.v[0] != want(layer, p, 0u) || row.v[77] != want(layer, p, 77u) || row.v[131] != want(layer, p, 131u)) atomicAdd(st.v[o + 2u], 1u);
+        }
+    }
+}

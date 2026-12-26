@@ -94,6 +94,8 @@ if not os.path.exists(ne_path):
                 left = n
                 while left:
                     chunk = fi.read(min(left, 64 << 20))
+                    if not chunk:
+                        raise EOFError(f"{s} is truncated ({k})")
                     fo.write(chunk)
                     left -= len(chunk)
     os.replace(tmp, ne_path)

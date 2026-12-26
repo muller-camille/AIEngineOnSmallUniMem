@@ -107,6 +107,8 @@ def main() -> int:
                     left = nbytes
                     while left:
                         buf = src.read(min(left, 64 << 20))
+                        if not buf:
+                            raise EOFError(f"{shard} is truncated ({name})")
                         dst.write(buf)
                         left -= len(buf)
                 manifest[name] = {"dtype": info["dtype"], "shape": info["shape"], "where": "ngram", "part": k}
@@ -116,13 +118,17 @@ def main() -> int:
                 fn = os.path.join(out, "dense", name + ".bin")
                 with open(path, "rb") as src, open(fn, "wb") as dst:
                     src.seek(off)
-                    dst.write(src.read(nbytes))
+                    buf = src.read(nbytes)
+                    if len(buf) != nbytes:
+                        raise EOFError(f"{shard} is truncated ({name})")
+                    dst.write(buf)
                 manifest[name] = {"dtype": info["dtype"], "shape": info["shape"], "where": "dense"}
-        os.remove(path)
+        with open(man_path + ".tmp", "w") as f:
+            json.dump(manifest, f, indent=0)
+        os.replace(man_path + ".tmp", man_path)  # before the shard goes: a kill in between must not lose its entries
         with open(done_path, "a") as f:
             f.write(shard + "\n")
-        json.dump(manifest, open(man_path + ".tmp", "w"), indent=0)
-        os.replace(man_path + ".tmp", man_path)
+        os.remove(path)
         el = time.time() - t_start
         print(f"[{i + 1}/{len(todo)}] {shard} converted in {time.time() - t0:.0f}s; elapsed {el / 60:.1f} min, "
               f"eta {el / (i + 1) * (len(todo) - i - 1) / 60:.0f} min", flush=True)

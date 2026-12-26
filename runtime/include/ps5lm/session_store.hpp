@@ -139,6 +139,16 @@ public:
         }
     }
 
+    // KV paging: the file holding the first `rows` rows of what the engine has in memory (the bound conversation), or rows = 0
+    std::string rows_file(const FlashEngine& e, uint64_t& rows) const {
+        rows = 0;
+        if (!on_ || bound_ < 0) return {};
+        const auto& s = ss_[size_t(bound_)];
+        const uint32_t p = e.pos();
+        while (rows < s.toks.size() && rows < p && int64_t(s.toks[rows]) == e.token_at(uint32_t(rows))) ++rows;
+        return s.dir + "/kv";
+    }
+
     // Engine state -> the bound conversation: rows written since its last save, the in-memory snapshots that are not on
     // the drive yet, and (live) the state at the current position. Returns seconds.
     double commit(FlashEngine& e, bool live) {
@@ -211,10 +221,12 @@ public:
             s.last_use = ++clock_;
             write_meta(s);
             s.bytes = disk_bytes(s);
-            make_room(0);
+            const std::string dir = s.dir;
+            const size_t n_ck = s.ck.size();
+            make_room(0);   // may erase older sessions: s is no longer valid
             const double t = secs(t0, Clock::now());
-            std::fprintf(stderr, "session store: saved %s at %u tokens (%.0f MB written, %zu resume points) in %.3f s\n", s.dir.c_str(), pos,
-                         double(wrote) / 1e6, s.ck.size(), t);
+            std::fprintf(stderr, "session store: saved %s at %u tokens (%.0f MB written, %zu resume points) in %.3f s\n", dir.c_str(), pos,
+                         double(wrote) / 1e6, n_ck, t);
             return t;
         } catch (const std::exception& ex) {  // a full or failing drive must never take the server down
             std::fprintf(stderr, "session store: save failed (%s); the conversation stays in memory only\n", ex.what());

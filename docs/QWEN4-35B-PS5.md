@@ -38,7 +38,8 @@ weights are read once per pass. Only the n-gram table (19.4 GiB, a few KiB per t
   dedup, 4-slot recurrent-state ring, adaptive MTP gate, continuous batching for B = 1..4).
 - `include/ps5lm/qwen4_kv_store.hpp`: the paged KV and session store (4-token block records, logical-to-physical block
   map, LRU-clock eviction, recurrent-state checkpoints so a rewound or edited conversation resumes from the nearest
-  earlier point, crash-safe metadata).
+  earlier point, crash-safe metadata). Its record I/O is `kv_block_io.hpp`; what it took from HorizonKV and what it did
+  not is in [`HKV-EVALUATION.md`](HKV-EVALUATION.md).
 - `shaders/`: GLSL compute kernels (EXL3 K2-K7 matvec and matrix-matrix, split-KV sparse attention with 16/8/4-bit KV,
   the indexer, GDN, router, vision transformer).
 - `tools/qwen4_server.py`: OpenAI- and Anthropic-compatible server (tool calls, thinking, image and video input,

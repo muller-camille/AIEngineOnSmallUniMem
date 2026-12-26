@@ -464,6 +464,7 @@ public:
         idx_on_ = o_.indexer && o_.max_ctx > 2051;
         if (o_.pack_name.empty()) o_.pack_name = o_.bits == 2 ? "experts_q2.pack" : o_.bits == 3 ? "experts_exl3.pack" : "experts_q4.pack";
         if (o_.mtp && (o_.bits != 3 || NL_ != L)) throw std::runtime_error("--mtp needs --bits 3 and all 48 layers");
+        o_.kv_base = (o_.kv_base + kKvGran - 1) / kKvGran * kKvGran;  // sessions are saved in units of kKvGran rows
         if (o_.spec_k && !o_.mtp) o_.mtp = true;  // speculative decoding drafts with the MTP head
         if (1 + o_.spec_k > kMaxTB) throw std::runtime_error("spec_k too large");
         if (o_.bits == 3) load_exl3_geometry();
@@ -4836,8 +4837,9 @@ private:
                 VkBuffer sb = d_.buf_of(aEf_, so), db = d_.buf_of(A_.H, doff);
                 VkBufferCopy rg[HC];
                 for (uint32_t c = 0; c < HC; ++c) rg[c] = {so, doff + uint64_t(c) * HID * 4, HID * 4};
+                xbar(cb);
                 vkCmdCopyBuffer(cb, sb, db, HC, rg);
-                BAR(cb, __LINE__);
+                xbar(cb);
                 for (uint32_t c = 0; c < HC; ++c) MV(cb, mtp_fch_, A_.N + uint64_t(c) * HID * 4, A_.H + uint64_t(c) * HID * 4, HID, HID, 1, 1.f, false);
                 BAR(cb, __LINE__);
             };

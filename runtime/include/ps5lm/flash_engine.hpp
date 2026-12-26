@@ -19,6 +19,7 @@
 #pragma once
 
 #include "ps5lm/expert_streamer.hpp"
+#include "ps5lm/kv_pager.hpp"
 #include "ps5lm/platform.hpp"
 #include "ps5lm/quant.hpp"
 #include "ps5lm/vk.hpp"
@@ -86,6 +87,8 @@ struct alignas(8) PcAttnSplit { uint64_t q, kc, vc, part, params; uint32_t max_c
 struct alignas(8) PcAttnComb { uint64_t part, g, outp, params; uint32_t max_chunks, pad; uint64_t sel = 0; };
 struct alignas(8) PcIdxPrep { uint64_t iqk, qnw, qi, rk, params; float eps, theta; };                       // S19 QSA indexer
 struct alignas(8) PcSelStat { uint64_t sel, params, last, cnt; uint32_t win, pad; };  // S32 tiering probe
+struct alignas(8) PcKvWant { uint64_t hdr, sel, map, stamp, work; uint32_t sstr, pad; };  // KV paging (kv_want / kv_fill.comp)
+struct alignas(8) PcKvFill { uint64_t hdr, sel, map, stamp, work, box, err, kc, vc; uint32_t sstr, T, layer, kw, vw, pad; };
 struct alignas(8) PcIdxSel { uint64_t qi, rk, pk, knw, sel, params; uint32_t t; float eps, theta; uint32_t gmin; uint64_t scr; };
 struct alignas(8) PcIdxScore { uint64_t qi0, pk, rk, knw, par0, scr0; uint32_t S, T, nwg; float eps, theta; uint32_t pad; };  // S30
 struct alignas(8) PcIdxScoreW { uint64_t qi0, pk, scr0; uint32_t qis, scrs, pos0, T, nwg, pad; };  // S33 wide prefill scores
@@ -185,6 +188,12 @@ struct EngineOptions {
     int kv16 = -1;               // S19: fp16 K/V cache (-1 auto: on when max_ctx > 2048)
     uint32_t kv_base = 0;        // S20 elastic KV: positions backed at start (0 = all of max_ctx); beyond, KV pages are
                                  // taken from retired expert slots on demand and given back on reset / restore
+    // KV paging (docs/KV-PAGING.md, needs kv_base, the indexer and --kv-store): while decoding a long context, only the
+    // newest kv_page_win positions and kv_page selected ones (hot set) of the trunk's K/V stay in memory; the rest is read
+    // from the conversation's file when the indexer selects it. Exact. 0 = off.
+    uint32_t kv_page = 0, kv_page_win = 4096;
+    uint32_t kv_page_min = 65536;  // only for contexts of at least this many tokens
+    uint32_t kv_page_after = 256;  // and once a reply is this long (a prefill afterwards has to read everything back)
     uint32_t kvq = 0;            // S20 quantized KV: 8 = int8 K/V, 4 = k8v4 (int8 K + rotated int4 V), 2 = k4v4 (rotated 4-bit K and V); 0 = off (kv16/fp32)
     bool indexer = true;         // S19: QSA indexer (the model's sparse attention) when max_ctx > 2051; false = dense
     uint32_t layers = L;    // validation: run only the first N layers
@@ -326,6 +335,8 @@ struct EngineStats {
     // S17 prefetch outcome at the target layer's bind: [0] immediate (depth < defer_from), [1] deferred (idle SSD)
     uint64_t pref_used[2] = {0, 0}, pref_unused[2] = {0, 0}, pref_def_issued = 0, pref_def_dropped = 0;
     uint64_t early_total = 0, early_correct = 0, early_issued = 0;  // S17 early routing
+    uint64_t kvp_req = 0, kvp_blocks = 0, kvp_reads = 0, kvp_bytes = 0;  // KV paging: attention layers that waited, blocks / reads / bytes
+    double t_kvp = 0;                                                    // ... and the time spent answering them
     uint64_t rr_sel = 0, rr_swaps = 0, rr_miss_kept = 0;  // S24 cache-aware routing: biased selections, substituted experts, non-resident experts kept
     double rr_mass = 0;                 // ... and the true top-K weight share that was displaced (sum over selections)
     uint64_t rr_shadow = 0;  // S35 shadow uses given to displaced experts
@@ -464,6 +475,7 @@ public:
         idx_on_ = o_.indexer && o_.max_ctx > 2051;
         if (o_.pack_name.empty()) o_.pack_name = o_.bits == 2 ? "experts_q2.pack" : o_.bits == 3 ? "experts_exl3.pack" : "experts_q4.pack";
         if (o_.mtp && (o_.bits != 3 || NL_ != L)) throw std::runtime_error("--mtp needs --bits 3 and all 48 layers");
+        o_.kv_base = (o_.kv_base + kKvGran - 1) / kKvGran * kKvGran;  // sessions are saved in units of kKvGran rows
         if (o_.spec_k && !o_.mtp) o_.mtp = true;  // speculative decoding drafts with the MTP head
         if (1 + o_.spec_k > kMaxTB) throw std::runtime_error("spec_k too large");
         if (o_.bits == 3) load_exl3_geometry();
@@ -475,10 +487,14 @@ public:
         map_pool();
         ek_init_pool();
         load_pipelines();
+        kvp_init();
         record();
         hist_ = {EOS, EOS};
         ::malloc_trim(0);  // give the loader's temporary buffers back to the kernel
     }
+    struct NoModel {};  // tests/test_kv_paging_engine.cpp: the elastic KV on a pool the test builds, nothing loaded
+    FlashEngine(const EngineOptions& o, NoModel) : o_(o), d_{&ctx_} { NL_ = std::min(o.layers, L); }
+    friend struct KvPagingTest;
     ~FlashEngine() {
         vkDeviceWaitIdle(ctx_.dev);
         if (o_.slab_hugetlb && prev_hugepages_ >= 0) set_hugepages(prev_hugepages_);  // in-use pages free at exit as surplus
@@ -515,6 +531,12 @@ public:
         ctx_.run(cb_reset_);
         hist_ = {EOS, EOS};
         carry_release();
+        try {
+            kvp_exit(0);
+        } catch (const std::exception& ex) {  // the rows the caches keep across a reset could not be read back
+            std::fprintf(stderr, "KV paging: %s\n", ex.what());
+            kv_hist_.clear();
+        }
         ek_shrink(0);
     }
     uint32_t n_snapshots() const { return uint32_t(snaps_.size()); }
@@ -553,6 +575,7 @@ public:
         hist_ = sn.hist;
         sn.last_use = ++use_clock_;
         carry_release();
+        kvp_exit(pos());
         ek_shrink(pos());
         return true;
     }
@@ -563,7 +586,8 @@ public:
     // block one run per cache (allocation order), so rows append in place and every transfer is 4 KiB aligned
     // (kKvGran positions of any cache are a multiple of 4096 bytes). All of them run with the GPU idle.
     static constexpr uint32_t kKvGran = 256, kKvBlock = 4096;
-    bool persist_ok() const { return stage_.buf && !kvb_.empty() && o_.max_ctx % kKvGran == 0 && rstate_bytes_ % 4096 == 0; }
+    bool persist_ok() const { return stage_.buf && persist_fits(); }
+    bool persist_fits() const { return !kvb_.empty() && o_.max_ctx % kKvGran == 0 && rstate_bytes_ % 4096 == 0; }
     size_t kv_caches() const { return kvb_.size(); }
     uint64_t kv_per_pos(size_t i) const { return kvb_[i].per_pos; }
     uint64_t kv_row_bytes() const { uint64_t t = 0; for (auto& k : kvb_) t += k.per_pos; return t; }
@@ -588,7 +612,10 @@ public:
         return bounce_;
     }
     // rows [lo, hi) of every cache <-> fd (lo, hi multiples of kKvGran, hi <= max_ctx)
-    void kv_io(int fd, bool save, uint64_t lo, uint64_t hi) {
+    // only = the paged K/V caches (kvp_exit)
+    void kv_io(int fd, bool save, uint64_t lo, uint64_t hi, bool only = false) {
+        if (!save) kvp_exit(lo);                              // rows [0, lo) stay valid
+        else if (lo < kvp_cut_ && hi > lo) kvp_exit(o_.max_ctx);  // rows below the cut are asked for
         if (hi <= lo) return;
         if (lo % kKvGran || hi % kKvGran || hi > o_.max_ctx) throw std::runtime_error("kv_io: unaligned row range");
         if (!save) ek_ensure(hi);
@@ -625,6 +652,7 @@ public:
             used = 0;
         };
         for (size_t i = 0; i < kvb_.size(); ++i) {
+            if (only && !kvp_cache(i)) continue;
             const uint64_t pp = kvb_[i].per_pos;
             for (uint64_t r = lo; r < hi;) {
                 const uint64_t room = (kSeg - used) / (pp * kKvGran) * kKvGran;
@@ -684,6 +712,7 @@ public:
         ek_ensure(uint64_t(pos()) + 1 + o_.spec_k + 2);
         st_->cache().tick();
         if (tok_cb_[0]) return feed_onecb(tok, want_out);
+        kvp_exit(o_.max_ctx);  // only the one-command-buffer paths answer the pager's requests
         if (pos() >= o_.max_ctx) throw std::runtime_error("context full");
         auto t_h0 = Clock::now();
         hist_.push_back(tok);
@@ -794,6 +823,7 @@ public:
     // first), publish the resident table (flag A: the GPU starts their gate/up/act/down), prefetch, wait the misses,
     // publish the full table (flag B). Same binding logic as feed(), so the tokens are identical.
     void service() {
+        if (kvp_cut_) kvp_pump();
         st_->reap(false);
         if (o_.defer_from) pump_deferred();
         if (!rr_q_.empty()) rr_pump();
@@ -884,6 +914,7 @@ public:
         pmail_host_ = ctlp_ + kCtlPmail;
         stats_.t_host += secs(t_h0, Clock::now());
         auto a = Clock::now();
+        kvp_next_pass();
         ctx_.submit(tok_cb_[want_out ? 1 : 0], fence_);
         auto* slots_tab = static_cast<uint64_t*>(pSl_);
         for (uint32_t s = 0; s < NL_; ++s) {
@@ -1051,6 +1082,7 @@ public:
         st_->tier_admit_enable(pos() >= o_.tier_min_ctx);  // S31
         if (T < 2 || T > 1 + o_.spec_k || vsteps_.empty()) throw std::runtime_error("verify: bad batch size");
         if (has_vonecb(T)) return verify_onecb(v, T, out, decide);  // S18 stage C
+        kvp_exit(o_.max_ctx);
         const uint32_t p = pos();
         if (p + T > o_.max_ctx) throw std::runtime_error("context full");
         auto t_h0 = Clock::now();
@@ -1501,6 +1533,7 @@ public:
         st_->tier_admit_enable(false);  // S31: no pool -> tier copies during a prefill
         const uint32_t T = 4, G = N / 4, p0 = pos();
         if (p0 + N > o_.max_ctx) throw std::runtime_error("context full");
+        kvp_exit(o_.max_ctx);  // a chunk's queries select blocks everywhere: all rows back in memory
         ek_ensure(uint64_t(p0) + N + 2);
         auto t_h0 = Clock::now();
         std::vector<int64_t> h2 = hist_;
@@ -1783,6 +1816,7 @@ public:
         for (uint32_t t = 0; t < T; ++t) st_->cache().tick();
         stats_.t_host += secs(t_h0, Clock::now());
         auto a = Clock::now();
+        kvp_next_pass();
         ctx_.submit(pf ? vcbp_[T] : vcb_[T], fence_);
         auto* slots_tab = static_cast<uint64_t*>(pSl_);
         for (uint32_t s = 0; s < NL_; ++s) {
@@ -2925,7 +2959,7 @@ private:
         e.b = ctx_.create_sparse(uint64_t(o_.max_ctx) * per_pos, al, bits);
         e.per_pos = per_pos;
         if (!ek_page_) { ek_page_ = al; ek_bits_ = bits; }
-        if (al != ek_page_) throw std::runtime_error("elastic KV: sparse alignment differs between buffers");
+        if (ek_page_ % al) throw std::runtime_error("elastic KV: sparse alignment differs between buffers");
         ek_bits_ &= bits;
         e.pages = (uint64_t(o_.kv_base) * per_pos + ek_page_ - 1) / ek_page_;
         uint32_t type = 0;
@@ -3041,8 +3075,10 @@ private:
             const uint64_t want = std::max(base_pages, (target * e.per_pos + ek_page_ - 1) / ek_page_);
             while (e.pages > want) {
                 --e.pages;
-                mbs[i].push_back({e.pages * ek_page_, std::min<uint64_t>(ek_page_, e.b.size - e.pages * ek_page_), VK_NULL_HANDLE, 0, 0});
-                ek_free_.push_back(e.ext.back());
+                if (e.ext.back().first) {  // else: a page KV paging already took
+                    mbs[i].push_back({e.pages * ek_page_, std::min<uint64_t>(ek_page_, e.b.size - e.pages * ek_page_), VK_NULL_HANDLE, 0, 0});
+                    ek_free_.push_back(e.ext.back());
+                }
                 e.ext.pop_back();
             }
             if (!mbs[i].empty()) bi.push_back({e.b.buf, uint32_t(mbs[i].size()), mbs[i].data()});
@@ -3065,6 +3101,240 @@ private:
         ek_init_pool_offsets();
         n_slots_live_ = n_slots_;
         std::fprintf(stderr, "elastic KV: back to %u positions, every slot returned to the pool\n", o_.kv_base);
+    }
+    // ---- KV paging (docs/KV-PAGING.md) ----
+    // On: positions [0, kv_page) of every trunk layer's K/V are hot slots (one 4-token block each), [kv_page, cut) has no
+    // memory, [cut, ..) is as always. kv_want / kv_fill.comp sit between the indexer and the attention: they map selected
+    // positions below the cut to slots and wait for the host to read the missing blocks from the conversation's file.
+    // The pooled indexer keys and the MTP layer's K/V stay in memory.
+public:
+    bool kvp_on() const { return kvp_cut_ != 0; }
+    bool kvp_ok() const { return kvp_cfg_ && ek_grow_ok_ && tok_cb_[0]; }
+    bool kvp_wanted(uint32_t generated) const {
+        return kvp_ok() && !kvp_on() && generated >= o_.kv_page_after && pos() >= o_.kv_page_min;
+    }
+    // Between tokens. path holds rows [0, rows) of the current conversation (kv_io layout). False: nothing to gain.
+    bool kvp_enter(const std::string& path, uint64_t rows) {
+        if (!kvp_ok() || kvp_on()) return false;
+        for (uint32_t T = 2; T <= 1 + o_.spec_k; ++T) if (!has_vonecb(T)) return false;
+        const uint64_t H = o_.kv_page;
+        if (pos() < H + o_.kv_page_win) return false;
+        const uint64_t cut = std::min<uint64_t>({rows, pos() - o_.kv_page_win, ek_commit_}) / kKvGran * kKvGran;
+        if (cut < H + 16384) return false;
+        const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+        if (fd < 0) return false;
+        struct stat st;
+        if (::fstat(fd, &st) != 0 || uint64_t(st.st_size) < kv_file_off(kvb_.size() - 1, cut - 1) + kvb_.back().per_pos) { ::close(fd); return false; }
+        auto t0 = Clock::now();
+        for (SlotId q : pinned_) st_->cache().unpin(q);
+        pinned_.clear();
+        carry_release();
+        const uint64_t r0 = ek_retired_;
+        std::vector<std::vector<VkSparseMemoryBind>> mbs(ek_.size());
+        uint64_t freed = 0;
+        for (size_t i = 0; i < ek_.size(); ++i) {
+            auto& e = ek_[i];
+            if (!kvp_cache(i)) continue;
+            const uint64_t base = e.pages - e.ext.size();
+            const uint64_t a = std::max(base, (H * e.per_pos + ek_page_ - 1) / ek_page_), b = cut * e.per_pos / ek_page_;
+            for (uint64_t p = a; p < b; ++p) {
+                auto& x = e.ext[p - base];
+                mbs[i].push_back({p * ek_page_, ek_page_, VK_NULL_HANDLE, 0, 0});
+                ek_free_.push_back(x);
+                x = {VK_NULL_HANDLE, 0};
+                ++freed;
+            }
+        }
+        ek_bind(mbs);
+        const uint32_t B = o_.max_ctx / 4, S = o_.kv_page / 4;
+        for (uint32_t a = 0; a < kvp_l_.size(); ++a) {  // slot s starts out holding block s: rows [0, H) are where they were
+            uint32_t* m = static_cast<uint32_t*>(kvp_map_.map) + uint64_t(a) * B;
+            for (uint32_t b = 0; b < B; ++b) m[b] = b < S ? b : kPgNone;
+        }
+        std::memset(kvp_stamp_.map, 0, kvp_stamp_.size);
+        kvp_host_->init(kvp_box_.map, uint32_t(kvp_l_.size()), S, kvp_stamp_.as<uint32_t>(), uint32_t(kv_row(false) * 8), uint32_t(kv_row(true) * 8),
+                       [this](uint32_t a, bool v, uint32_t b) { return kv_file_off(kvp_c_[a] + (v ? 1 : 0), uint64_t(b) * 4); });
+        kvp_fd_ = fd;
+        kvp_cut_ = uint32_t(cut);
+        kvp_hdr_.as<uint32_t>()[0] = kvp_cut_;
+        const size_t moved = ek_compact();
+        std::fprintf(stderr, "KV paging on: rows %llu-%llu on the drive (%.0f MiB freed), %llu expert slots back in the pool (%.0f MiB), %zu pages moved, %.1f ms\n",
+                     (unsigned long long)H, (unsigned long long)cut, double(freed * ek_page_) / 1048576.0, (unsigned long long)(r0 - ek_retired_),
+                     double(r0 - ek_retired_) * slot_bytes_ / 1048576.0, moved, secs(t0, Clock::now()) * 1e3);
+        return true;
+    }
+    // Every position backed again; rows [0, keep) valid. keep = max_ctx: all of them.
+    void kvp_exit(uint64_t keep) {
+        if (!kvp_cut_) return;
+        auto t0 = Clock::now();
+        const uint32_t cut = kvp_cut_;
+        struct Fd { int fd; ~Fd() { ::close(fd); } } f{kvp_fd_};
+        kvp_cut_ = 0;
+        kvp_fd_ = -1;
+        kvp_hdr_.as<uint32_t>()[0] = 0;
+        if (keep < cut) ek_shrink(keep);
+        for (SlotId q : pinned_) st_->cache().unpin(q);
+        pinned_.clear();
+        uint64_t need = 0;
+        for (auto& e : ek_) for (auto& x : e.ext) need += !x.first;
+        while (ek_free_.size() < need)
+            if (!ek_retire_one()) throw std::runtime_error("KV paging: no more expert slots to retire");
+        std::vector<std::vector<VkSparseMemoryBind>> mbs(ek_.size());
+        for (size_t i = 0; i < ek_.size(); ++i) {
+            auto& e = ek_[i];
+            const uint64_t base = e.pages - e.ext.size();
+            for (size_t k = 0; k < e.ext.size(); ++k) {
+                if (e.ext[k].first) continue;
+                e.ext[k] = ek_free_.back();
+                ek_free_.pop_back();
+                const uint64_t p = base + k;
+                mbs[i].push_back({p * ek_page_, std::min<uint64_t>(ek_page_, e.b.size - p * ek_page_), e.ext[k].first, e.ext[k].second, 0});
+            }
+        }
+        ek_bind(mbs);
+        n_slots_live_ = n_slots_ - uint32_t(ek_retired_);
+        const uint64_t hi = std::min<uint64_t>(cut, ek_commit_ / kKvGran * kKvGran);
+        kv_io(f.fd, false, 0, hi, true);
+        std::fprintf(stderr, "KV paging off: rows 0-%llu read back, %.1f ms\n", (unsigned long long)hi, secs(t0, Clock::now()) * 1e3);
+    }
+private:
+    bool kvp_cache(size_t i) const { return i < kvp_is_.size() && kvp_is_[i]; }
+    void kvp_next_pass() {  // before a submit: the pass number stamps the slots it selects and names its requests
+        if (kvp_cut_) kvp_hdr_.as<uint32_t>()[1] = ++kvp_seq_ & 0x0FFFFFFFu;
+    }
+    void kvp_pump() {
+        auto t = Clock::now();
+        const uint64_t r0 = kvp_host_->reader().reads, b0 = kvp_host_->reader().bytes;
+        const uint32_t n = kvp_host_->pump(kvp_fd_, kvp_seq_ & 0x0FFFFFFFu);
+        if (!n) return;
+        ++stats_.kvp_req;
+        stats_.kvp_blocks += n;
+        stats_.kvp_reads += kvp_host_->reader().reads - r0;
+        stats_.kvp_bytes += kvp_host_->reader().bytes - b0;
+        stats_.t_kvp += secs(t, Clock::now());
+    }
+    const char* kvp_refusal() const {  // null = the options allow paging. Runs before record(): stage_, and so persist_ok(), comes later
+        return ek_.empty() || ek_.size() != kvb_.size() ? "needs --kv-base" : !idx_on_ ? "needs the indexer" : !o_.onecb ? "needs one command buffer per token"
+               : !(o_.persist || !snaps_.empty()) ? "needs --kv-store or snapshots"
+               : !persist_fits() ? "needs a context length the session store accepts"
+               : o_.kv_page < std::max(o_.kv_base, PagerHost::kMinSlots * 4) || o_.kv_page > PagerHost::kMaxSlots * 4 ? "--kv-page out of range (12288-65536, >= --kv-base)"
+               : nullptr;
+    }
+    void kvp_init() {  // before record(): tables, mailbox, pipelines
+        if (!o_.kv_page) return;
+        o_.kv_page = o_.kv_page / 1024 * 1024;
+        const char* no = kvp_refusal();
+        if (no) { std::fprintf(stderr, "KV paging: off (%s)\n", no); return; }
+        if (!ctx_.has_coherent) { std::fprintf(stderr, "KV paging: off (needs GPU-uncached memory)\n"); return; }
+        kvp_setup(ctx_.create_uncached(kvp_box_bytes()));
+    }
+    uint64_t kvp_box_bytes() const { return PagerHost::box_bytes(uint32_t(kv_row(false) * 8), uint32_t(kv_row(true) * 8)); }
+    void kvp_setup(const vk::Buffer& box) {
+        kvp_is_.assign(kvb_.size(), 0);
+        for (uint32_t l = 0; l < NL_; ++l) {
+            if (!W_[l].attn) continue;
+            size_t i = 0;
+            while (i + 1 < kvb_.size() && kvb_[i].addr != kc_[l]) ++i;
+            if (i + 1 >= kvb_.size() || kvb_[i + 1].addr != vc_[l]) throw std::logic_error("KV paging: cache order");
+            kvp_is_[i] = kvp_is_[i + 1] = 1;
+            kvp_l_.push_back(l);
+            kvp_c_.push_back(i);
+        }
+        const uint64_t A = kvp_l_.size();
+        kvp_map_ = ctx_.create(A * (o_.max_ctx / 4) * 4);
+        kvp_stamp_ = ctx_.create(A * (o_.kv_page / 4) * 4, true, VK_MEMORY_PROPERTY_HOST_CACHED_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        kvp_work_ = ctx_.create(16384);
+        kvp_hdr_ = ctx_.create(4096);
+        kvp_box_ = box;
+        std::memset(kvp_work_.map, 0, kvp_work_.size);
+        std::memset(kvp_hdr_.map, 0, kvp_hdr_.size);
+        kvp_hdr_.as<uint32_t>()[2] = PagerHost::wait_ticks(ctx_.props.limits.timestampPeriod);
+        std::memset(kvp_box_.map, 0, PagerHost::kData * 4);
+        pKvw_ = ctx_.pipeline(o_.shader_dir + "/kv_want.spv", sizeof(PcKvWant), 0);
+        pKvf_ = ctx_.pipeline(o_.shader_dir + "/kv_fill.spv", sizeof(PcKvFill), 0);
+        kvp_host_ = std::make_unique<PagerHost>();
+        kvp_cfg_ = true;
+        std::fprintf(stderr, "KV paging: contexts >= %u tokens, after %u generated; %u positions hot + the newest %u in memory\n", o_.kv_page_min,
+                     o_.kv_page_after, o_.kv_page, o_.kv_page_win);
+    }
+    // between idx_select and the attention of trunk layer l; both kernels return at once while paging is off
+    void KVPAGE(VkCommandBuffer cb, uint32_t l, uint64_t sel, uint32_t T) {
+        if (!kvp_cfg_ || !kvp_rec_ || !ctl_.map || l >= L) return;  // ctl_: the one-command-buffer recordings only
+        const uint64_t a = uint64_t(std::find(kvp_l_.begin(), kvp_l_.end(), l) - kvp_l_.begin());
+        const uint64_t map = kvp_map_.addr + a * (o_.max_ctx / 4) * 4, stamp = kvp_stamp_.addr + a * (o_.kv_page / 4) * 4;
+        PcKvWant w{kvp_hdr_.addr, sel, map, stamp, kvp_work_.addr, uint32_t(act_stride_), 0};
+        vk::Ctx::dispatch(cb, pKvw_, &w, T);
+        BAR(cb, __LINE__);
+        PcKvFill f{kvp_hdr_.addr, sel, map, stamp, kvp_work_.addr, kvp_box_.addr, ctl_.addr + kCtlErr, kc_[l], vc_[l], uint32_t(act_stride_), T, uint32_t(a),
+                   uint32_t(kv_row(false) * 2), uint32_t(kv_row(true) * 2), 0};
+        vk::Ctx::dispatch(cb, pKvf_, &f, 1);
+        BAR(cb, __LINE__);
+    }
+    void ek_bind(const std::vector<std::vector<VkSparseMemoryBind>>& mbs) {
+        std::vector<VkSparseBufferMemoryBindInfo> bi;
+        for (size_t i = 0; i < mbs.size(); ++i) if (!mbs[i].empty()) bi.push_back({ek_[i].b.buf, uint32_t(mbs[i].size()), mbs[i].data()});
+        ctx_.bind_sparse(bi);
+    }
+    // Copy the pages still in use out of the expert slots retired last, so that as many slots as possible return to the
+    // pool (ek_return_all only does it when the whole context is gone). GPU idle, carries released. Returns pages moved.
+    size_t ek_compact() {
+        auto& cc = st_->cache();
+        std::vector<CompactClass> cls;
+        for (uint32_t c = 0; c < cc.n_classes() && c < 2; ++c) cls.push_back({cc.class_begin(int(c)), cc.class_end(int(c)), ek_rb_[c]});
+        const auto glob = [&](const std::pair<VkDeviceMemory, uint64_t>& x) {
+            for (size_t c = 0; c < sch_.size(); ++c) if (sch_[c].mem == x.first) return ex_chunk_start_[c] + x.second;
+            throw std::logic_error("elastic KV: unknown page");
+        };
+        struct Ref { size_t e, k; };
+        std::vector<Ref> ref;
+        std::vector<uint64_t> live, fre;
+        for (size_t i = 0; i < ek_.size(); ++i)
+            for (size_t k = 0; k < ek_[i].ext.size(); ++k)
+                if (ek_[i].ext[k].first) { ref.push_back({i, k}); live.push_back(glob(ek_[i].ext[k])); }
+        for (auto& x : ek_free_) fre.push_back(glob(x));
+        const CompactPlan p = plan_compact(cls, ex_off_, live, fre);
+        if (!p.moves.empty()) {
+            std::vector<std::vector<VkBufferCopy>> rg(sch_.size() * sch_.size());
+            std::vector<std::vector<VkSparseMemoryBind>> mbs(ek_.size());
+            for (auto [a, b] : p.moves) {
+                const uint32_t s = ek_chunk_of(live[a]), d = ek_chunk_of(fre[b]);
+                rg[s * sch_.size() + d].push_back({live[a] - ex_chunk_start_[s], fre[b] - ex_chunk_start_[d], ek_page_});
+                auto& e = ek_[ref[a].e];
+                const uint64_t pg = e.pages - e.ext.size() + ref[a].k;
+                e.ext[ref[a].k] = ek_free_[b];
+                mbs[ref[a].e].push_back({pg * ek_page_, std::min<uint64_t>(ek_page_, e.b.size - pg * ek_page_), ek_free_[b].first, ek_free_[b].second, 0});
+            }
+            VkCommandBuffer cb = ctx_.cmd();
+            vk::Ctx::begin(cb);
+            xbar(cb);
+            for (size_t i = 0; i < rg.size(); ++i)
+                if (!rg[i].empty()) vkCmdCopyBuffer(cb, sch_[i / sch_.size()].buf, sch_[i % sch_.size()].buf, uint32_t(rg[i].size()), rg[i].data());
+            xbar(cb);
+            vk::Ctx::end(cb);
+            ctx_.run(cb);
+            vkFreeCommandBuffers(ctx_.dev, ctx_.pool, 1, &cb);
+            ek_bind(mbs);
+        }
+        std::vector<std::pair<VkDeviceMemory, uint64_t>> keep;
+        for (uint32_t i : p.keep_free) keep.push_back(ek_free_[i]);
+        ek_free_ = std::move(keep);
+        ek_init_pool_offsets();
+        for (size_t c = 0; c < cls.size(); ++c) {
+            for (SlotId s = cls[c].rb; s < p.rb[c]; ++s) { cc.unretire(s); --ek_retired_; }
+            ek_rb_[c] = p.rb[c];
+            if (p.rb[c] < cls[c].end) {  // ek_harvest goes on below the lowest page taken so far
+                uint64_t lo = ek_hlo_[c];
+                const auto low = [&](const std::pair<VkDeviceMemory, uint64_t>& x) {
+                    const uint64_t g = glob(x);
+                    if (g >= ex_off_[p.rb[c]] && g < lo) lo = g;
+                };
+                for (auto& x : ek_free_) low(x);
+                for (auto& e : ek_) for (auto& x : e.ext) if (x.first) low(x);
+                ek_hlo_[c] = lo;
+            }
+        }
+        n_slots_live_ = n_slots_ - uint32_t(ek_retired_);
+        return p.moves.size();
     }
     // S21 elastic carry: back the residual carry for N tokens (pages from retired expert slots, GPU idle); S22: and the
     // [X | Y] rows of the chunk-wide expert-major MoE
@@ -3750,6 +4020,7 @@ private:
                     vk::Ctx::dispatch(cb, pSst_, &ss, 1);
                 }
             }
+            KVPAGE(cb, l, A_.Sel, 1);
             if (o_.attn_legacy) {
                 PcAttn at{A_.Q, A_.G, kc_[l], vc_[l], A_.Ao, aSc_, A_.Par};
                 vk::Ctx::dispatch(cb, pAt_, &at, 24);
@@ -4200,6 +4471,7 @@ private:
                     vk::Ctx::dispatch(cb, pIs_, &is, 1);
                 }
                 BAR(cb, __LINE__);
+                KVPAGE(cb, l, A0.Sel, T);
             }
             for (uint32_t t = 0; t < T; ++t) {
                 const Act a = act_at(t);
@@ -4836,8 +5108,9 @@ private:
                 VkBuffer sb = d_.buf_of(aEf_, so), db = d_.buf_of(A_.H, doff);
                 VkBufferCopy rg[HC];
                 for (uint32_t c = 0; c < HC; ++c) rg[c] = {so, doff + uint64_t(c) * HID * 4, HID * 4};
+                xbar(cb);
                 vkCmdCopyBuffer(cb, sb, db, HC, rg);
-                BAR(cb, __LINE__);
+                xbar(cb);
                 for (uint32_t c = 0; c < HC; ++c) MV(cb, mtp_fch_, A_.N + uint64_t(c) * HID * 4, A_.H + uint64_t(c) * HID * 4, HID, HID, 1, 1.f, false);
                 BAR(cb, __LINE__);
             };
@@ -4911,6 +5184,7 @@ private:
         record_verify();
         record_onecb();
         record_vonecb();
+        kvp_rec_ = false;  // layer-major chunks always run with every row in memory
         record_lm();
         cb_reset_ = ctx_.cmd();
         vk::Ctx::begin(cb_reset_, false);
@@ -5085,6 +5359,16 @@ private:
     std::vector<EkBuf> ek_;                           // S20 elastic KV
     std::vector<std::pair<VkDeviceMemory, uint64_t>> ek_free_;
     uint64_t ek_page_ = 0, ek_base_bytes_ = 0, ek_retired_ = 0, ek_hlo_[2] = {0, 0};
+    bool kvp_cfg_ = false;                      // KV paging configured; on while kvp_cut_ != 0
+    uint32_t kvp_cut_ = 0, kvp_seq_ = 0;
+    int kvp_fd_ = -1;                           // the conversation's kv file (stays readable if the store deletes it)
+    std::vector<uint8_t> kvp_is_;               // per kvb_ entry: paged
+    std::vector<uint32_t> kvp_l_;               // paged attention layers
+    std::vector<size_t> kvp_c_;                 // ... and their K cache in kvb_ (V follows)
+    vk::Buffer kvp_map_, kvp_stamp_, kvp_work_, kvp_hdr_, kvp_box_;
+    vk::Pipeline pKvw_, pKvf_;
+    std::unique_ptr<PagerHost> kvp_host_;
+    bool kvp_rec_ = true;                       // KVPAGE() records its kernels
     uint32_t ek_bits_ = ~0u, ek_commit_ = 0, ek_rb_[2] = {0, 0}, n_slots_live_ = 0;
     bool ek_grow_ok_ = false;
     bool lm_rec_ = false, lm_dedupe_ = false;         // S20: recording the layer-major prefill steps / they use unique-expert entries

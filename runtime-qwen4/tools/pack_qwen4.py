@@ -147,6 +147,8 @@ def write_safetensors(out_path, items):
             while rem > 0:
                 chunk = min(rem, 4 * 1024 * 1024)
                 buf = os.pread(src_fd[s], chunk, pos)
+                if not buf:
+                    raise EOFError(f"{s} is truncated ({k})")
                 f.write(buf)
                 pos += len(buf)
                 rem -= len(buf)
@@ -174,6 +176,8 @@ for l in LAYERS:
     for e in range(E):
         s, st, ln = spans[(l, e)]
         buf = os.pread(src_fd[s], ln, st)
+        if len(buf) != ln:
+            raise EOFError(f"{s} is truncated (layer {l} expert {e})")
         os.pwrite(fd, buf, b0 + e * sl)
         moved += ln
     with open(done_path, "a") as df:

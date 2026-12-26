@@ -1,0 +1,26 @@
+#version 450
+// Stand-in for qwen4_idx_select.comp (same interface and output format): 512 pseudo-random blocks that differ per layer.
+// One in eight changes with every token, the others every 64 tokens.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 512) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer W32 { uint v[]; };
+layout(push_constant) uniform PC {
+    uint64_t qi_ptr, pk_ptr, sel_ptr, scr_ptr, pos_ptr, bmp_ptr;
+    uint tok0, sel_stride, scr_stride;
+} pc;
+uint mix32(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; return x ^ (x >> 16); }
+void mark(uint b) { if (pc.bmp_ptr != 0ul) atomicOr(W32(pc.bmp_ptr).v[b >> 5], 1u << (b & 31u)); }
+void main() {
+    const uint tid = gl_LocalInvocationID.x, tk = pc.tok0 + gl_WorkGroupID.y;
+    const uint pos = W32(pc.pos_ptr).v[0] + tk, nb = (pos + 1u) >> 2;
+    W32 S = W32(pc.sel_ptr + uint64_t(tk * pc.sel_stride) * 4ul);
+    if (nb <= 512u) { if (tid == 0u) S.v[0] = 0u; return; }
+    const uint nq = nb & ~15u, lo = tid * nq / 512u, hi = (tid + 1u) * nq / 512u;
+    const uint b = lo + mix32(mix32(uint(pc.pk_ptr >> 5)) + tid * 977u + ((tid & 7u) == 0u ? pos : (pos >> 6)) * 131071u) % (hi - lo);
+    for (uint j = 0u; j < 4u; ++j) S.v[1u + 4u * tid + j] = 4u * b + j;
+    mark(b);
+    const uint tail0 = 4u * nb;
+    if (tid < 3u && tail0 + tid <= pos) { S.v[2049u + tid] = tail0 + tid; mark(nb); }
+    if (tid == 0u) S.v[0] = 2048u + (pos + 1u - tail0);
+}

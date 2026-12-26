@@ -362,6 +362,23 @@ static uint32_t draft_chain(FlashEngine& e, std::vector<int64_t>& v, uint32_t Tm
 }
 static SessionStore* g_store = nullptr;
 static bool g_ctx_save = false, g_ctx_load = false;
+// KV paging (docs/KV-PAGING.md): called between tokens; switches it on once per reply when the reply and the context are long
+struct PageIn {
+    bool tried = false;
+    void step(FlashEngine& e, const SessionStore* st, uint32_t generated) {
+        if (tried || !st || !e.kvp_wanted(generated)) return;
+        tried = true;
+        uint64_t rows = 0;
+        const std::string f = st->rows_file(e, rows);
+        if (!rows || !e.kvp_enter(f, rows)) std::fprintf(stderr, "KV paging: not used for this reply (%llu of %u rows on the drive)\n", (unsigned long long)rows, e.pos());
+    }
+};
+static void page_report(const EngineStats& a, const EngineStats& b, uint64_t toks) {
+    if (b.kvp_req == a.kvp_req) return;
+    const double n = double(std::max<uint64_t>(1, toks));
+    std::fprintf(stderr, "KV paging: per token %.1f blocks in %.1f reads (%.2f MB), %.1f attention layers waited, %.2f ms\n", double(b.kvp_blocks - a.kvp_blocks) / n,
+                 double(b.kvp_reads - a.kvp_reads) / n, double(b.kvp_bytes - a.kvp_bytes) / n / 1e6, double(b.kvp_req - a.kvp_req) / n, (b.t_kvp - a.t_kvp) / n * 1e3);
+}
 static int run_spec(FlashEngine& e, const std::vector<int64_t>& prompt, uint32_t gen, uint32_t k) {
     const uint32_t n = uint32_t(prompt.size()), want = gen + 1;
     std::vector<uint32_t> outputs;
@@ -418,8 +435,12 @@ static int run_spec(FlashEngine& e, const std::vector<int64_t>& prompt, uint32_t
     std::vector<int64_t> v(k + 1);
     std::vector<uint32_t> out(k + 1);
     uint64_t hist[16] = {}, cal_n[10] = {}, cal_ok[10] = {}, gated = 0, tsz[16] = {};
+    PageIn page;
+    const EngineStats kp0 = e.stats();
+    if (g_store && g_store->on() && e.kvp_ok()) g_store->bind(prompt, 0);
     double t_draft = 0, t_fill = 0, t_ver = 0, vio = 0, vgpu = 0, vpure = 0, vgb = 0, vga = 0, vdem = 0;
     while (outputs.size() < want && e.pos() + 1 < e.max_ctx()) {
+        page.step(e, g_store, uint32_t(outputs.size()));
         const uint32_t remaining = want - uint32_t(outputs.size());
         const uint32_t T = std::min<uint32_t>({k + 1, remaining, e.max_ctx() - e.pos()});
         if (T < 2) {  // last token: a plain step
@@ -474,6 +495,7 @@ static int run_spec(FlashEngine& e, const std::vector<int64_t>& prompt, uint32_t
     const double tg = secs(t_gen0, Clock::now());
     DiskStat::report(disk0, DiskStat::now(), tg);
     stats_line(e, n, uint32_t(outputs.size()), tg);
+    page_report(kp0, e.stats(), outputs.size());
     auto& s = e.stats();
     std::fprintf(stderr, "reads/tok(gen) %.1f\n", outputs.size() > 1 ? double(e.streamer().stats().reads_issued - reads0) / double(outputs.size() - 1) : 0.0);
     std::fprintf(stderr, "spec k=%u: %llu verify cycles, accepted %llu of %llu drafts (%.3f), %.3f tokens/cycle; histogram", k,
@@ -674,7 +696,7 @@ struct Request {
     SampleParams sp;
     std::vector<int64_t> ids, stop, snap;
 };
-static bool parse_request(const std::string& line, Request& r) {
+static bool parse_request(const std::string& line, Request& r) try {
     std::istringstream is(line.substr(1));
     std::string kv;
     while (is >> kv) {
@@ -695,6 +717,8 @@ static bool parse_request(const std::string& line, Request& r) {
         else if (k == "snap") r.snap = parse_ids(v);
     }
     return !r.ids.empty();
+} catch (const std::exception&) {  // a value that is no number, or out of range
+    return false;
 }
 
 static int run_server(FlashEngine& e, const std::string& residency, uint32_t spec_k, SessionStore& store) {
@@ -847,6 +871,8 @@ static int run_server(FlashEngine& e, const std::string& residency, uint32_t spe
         uint32_t gen = 0;
         const char* reason = cancelled ? "cancel" : "length";
         uint64_t cyc = 0, acc = 0, drafted = 0;
+        PageIn page;
+        const EngineStats kp0 = e.stats();
         const uint64_t pld_c0 = g_pld.cycles, pld_a0 = g_pld.accepted, pld_d0 = g_pld.drafted;
         if (spec && !cancelled) {
             // S18 speculative generation: MTP drafts spec_k tokens, one verify pass checks them. Greedy requests accept the
@@ -867,6 +893,7 @@ static int run_server(FlashEngine& e, const std::string& residency, uint32_t spe
             std::vector<uint32_t> out(spec_k + 1), smpl(spec_k + 1);
             bool go = emit(pending);
             while (go) {
+                page.step(e, &store, gen);
                 if (e.pos() + 1 >= e.max_ctx()) { reason = "ctx"; break; }
                 std::string l2;
                 while (in.next(l2, false)) if (!l2.empty() && l2[0] == 'X') cancelled = true;
@@ -914,6 +941,7 @@ static int run_server(FlashEngine& e, const std::string& residency, uint32_t spe
             }
         }
         while (!spec && !cancelled && gen < rq.max_new) {
+            page.step(e, &store, gen);
             const uint32_t tok = rq.sp.greedy_gpu() ? next : smp.sample(e.logits(), e.vocab(), rq.sp, counts, prompt_seen);
             ++gen;
             std::printf("T %u\n", tok);
@@ -939,6 +967,7 @@ static int run_server(FlashEngine& e, const std::string& residency, uint32_t spe
                     g_pld.drafted > pld_d0 ? double(g_pld.accepted - pld_a0) / double(g_pld.drafted - pld_d0) : 0.0, t_load,
                     fed && e.streamer().tier() ? double(e.streamer().tier()->stats().hits - tf0) / double(fed) : 0.0);
         std::fflush(stdout);
+        page_report(kp0, e.stats(), gen);
         e.selstat_report();  // S32 tiering probe (PS5LM_SELSTAT=1), to stderr
         if (store.on()) store.commit(e, true);  // after the reply: the next request finds this one on the drive
     }
@@ -1074,6 +1103,10 @@ int main(int argc, char** argv) {
         else if (a == "--ctx") o.max_ctx = uint32_t(std::stoul(nx()));        // S19/S20: context length (<= 262144)
         else if (a == "--kv16") o.kv16 = 1;                                   // S19: fp16 K/V cache (auto above 2048)
         else if (a == "--kv32") o.kv16 = 0;
+        else if (a == "--kv-page") o.kv_page = uint32_t(std::stoul(nx()));  // KV paging: hot positions per layer (0 = off)
+        else if (a == "--kv-page-min") o.kv_page_min = uint32_t(std::stoul(nx()));
+        else if (a == "--kv-page-after") o.kv_page_after = uint32_t(std::stoul(nx()));
+        else if (a == "--kv-page-window") o.kv_page_win = uint32_t(std::stoul(nx()));
         else if (a == "--kv-base") o.kv_base = uint32_t(std::stoul(nx()));  // S20 elastic KV (positions backed at start)
         else if (a == "--kv") { const std::string k = nx(); o.kvq = k == "q8" ? 8 : k == "k8v4" ? 4 : k == "k4v4" ? 2 : 0; if (k == "f16") o.kv16 = 1; if (k == "f32") o.kv16 = 0; }  // S20
         else if (a == "--no-indexer") o.indexer = false;                       // S19: dense attention beyond 2051 tokens

@@ -63,6 +63,7 @@ failed save (full drive) leaves the conversation in memory only. Neither stops t
 | `--kv-store-every T` | 8192 | periodic save during a prefill (0 = only after the request) |
 | `--kv-store-gap T` | 8192 | spacing of the resume points kept along a conversation (S30) |
 | `--kv-store-min T` | 256 | load from the drive only if it saves at least this many tokens |
+| `--kv-page N` | 0 (off) | read old K/V rows from here during long replies instead of keeping them in memory, see [`KV-PAGING.md`](KV-PAGING.md) |
 | `--ctx-save DIR`, `--ctx-load DIR` | - | CLI test: store the prompt's state / resume a prompt from it (`smoke.sh x --ctx-load DIR` must print PASS) |
 
 ## Limits

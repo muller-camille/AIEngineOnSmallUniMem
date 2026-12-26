@@ -2,7 +2,7 @@
 # Toggle the PS5 AI appliance between served models/modes safely (drains amdgpu TTM pool first).
 # All modes launch the unified Strata dashboard (qwen4_dash_rs) on :8080 so model switching works everywhere.
 # Usage:
-#   bash scripts/console/model_switch.sh glm                # GLM-5.3-Flash (glm2rl2, served production config)  (GLM_PACK=glm205 for the public pack)
+#   bash scripts/console/model_switch.sh glm                # GLM-5.3-Flash (glm2rl2, served production config; the public glm205 pack when that is what is installed; GLM_PACK=... wins)
 #   bash scripts/console/model_switch.sh qwen-flash-next    # Qwen3.8-Flash-Next 125B (EXL3 3.18bpw, S35 config)
 #   bash scripts/console/model_switch.sh qwen4-resident     # Qwen4-35B-A3B 2.65bpw K6 trunk (100% GPU-resident + MTP)
 #   bash scripts/console/model_switch.sh qwen4-resident-k4  # Qwen4-35B-A3B 2.65bpw K4 trunk (+346 MiB KV, faster decode)
@@ -96,16 +96,19 @@ case "$MODE" in
     ;;
 
   glm)
-    echo "Switching to GLM-5.3-Flash (glm2rl2, unified Strata dash)..."
-    stop_all
     G=/home/steam/ps5lm/glm
+    PACK=glm2rl2
+    if [ ! -f "$G/glm2rl2.pack" ] && [ -f "$G/glm205.pack" ]; then PACK=glm205; fi
+    PACK="${GLM_PACK:-$PACK}"
+    echo "Switching to GLM-5.3-Flash ($PACK, unified Strata dash)..."
+    stop_all
     cd /home/steam/ps5lm
     setsid -f python3 /home/steam/ps5lm/src/runtime-glm/tools/glm_server.py \
       --model /home/steam/ps5lm/glm-exl3 --pack-dir "$G" \
       --bin /home/steam/ps5lm/build-glm/glm_flash_decode \
       --shaders /home/steam/ps5lm/build-glm/shaders --port 8081 \
       --engine-args "--tier /dev/ps5lowmem --tier-min 0.5 --route-bias 0.4 --prefetch 6 --kv-store /home/steam/ps5lm/glm/sessions --kv-store-gb 16 --chunk 4096 --staged 1 --hcx2 --pk16 --pf-async --pool-true --vision /home/steam/ps5lm/glm-exl3" \
-      --pack "${GLM_PACK:-glm2rl2}" \
+      --pack "$PACK" \
       >> "$G/server.log" 2>&1 < /dev/null 9>&-
     sleep 2
     start_unified_dash /home/steam/ps5lm/glm-exl3 /home/steam/ps5lm/src/runtime-glm /home/steam/ps5lm/dash.jsonl "$G/dash.log" 0

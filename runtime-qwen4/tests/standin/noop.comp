@@ -1,0 +1,5 @@
+#version 450
+// Stand-in for every kernel test_kv_decode does not look at.
+layout(local_size_x = 64) in;
+layout(push_constant) uniform PC { uint a; } pc;
+void main() {}

@@ -103,7 +103,8 @@ fn hop(url: &str, post: Option<&[(&str, &str)]>, timeout: u64) -> Result<(Got, O
     }
     let pin = match ip { IpAddr::V6(a) => format!("{host}:{port}:[{a}]"), IpAddr::V4(a) => format!("{host}:{port}:{a}") };
     let mut cmd = Command::new("curl");
-    cmd.args(["-sS", "--compressed", "--proto", "=http,https", "--max-time", &timeout.to_string(),
+    // -g: with curl's {a,b} / [1-9] globbing one URL is several requests, to hosts that were never checked or pinned
+    cmd.args(["-g", "-sS", "--compressed", "--proto", "=http,https", "--max-time", &timeout.to_string(),
               "--max-filesize", &MAX_BODY.to_string(), "-A", UA, "-H", "Accept-Language: en-US,en;q=0.8",
               "--resolve", &pin, "-w", "%{stderr}\n\x1f%{http_code}\x1f%{content_type}\x1f%{redirect_url}"]);
     if let Some(form) = post {

@@ -20,26 +20,44 @@ jobs:
         run: python tools/smoke_evaluate.py
       - name: Runtime tools compile
         run: python -m compileall -q runtime/tools tools scripts
+      - name: Servers and dashboards against a stand-in engine
+        run: python runtime/tools/test_servers.py
 
   runtime:
     name: runtime (portable tests, shaders, engine compile)
     runs-on: ubuntu-24.04
+    container:
+      image: ubuntu:26.04   # 24.04's glslc (2023.8) lacks GL_EXT_integer_dot_product
+      options: --security-opt seccomp=unconfined   # the default profile blocks io_uring (KV pager tests)
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build g++-14 liburing-dev libvulkan-dev glslc shellcheck
-      - name: Portable tests (slot cache, quant, trace replay)
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git cmake pkg-config ninja-build g++-14 liburing-dev libvulkan-dev mesa-vulkan-drivers glslc shellcheck python3
+      - name: Portable tests (slot cache, quant, trace replay, KV paging on the software Vulkan driver)
         run: |
           cmake -S runtime -B build/host -G Ninja -DCMAKE_CXX_COMPILER=g++-14 -DPS5LM_NATIVE=OFF -DPS5LM_BUILD_BENCH=OFF
-          cmake --build build/host --target trace_replay test_slot_cache test_quant
+          cmake --build build/host --target trace_replay test_slot_cache test_quant test_kv_pager test_kv_pager_gpu test_kv_paging_engine
           ctest --test-dir build/host --output-on-failure
+          build/host/test_kv_pager_gpu build/host/shaders && build/host/test_kv_paging_engine build/host/shaders   # ctest accepts a skip, this does not
       - name: Every shader variant compiles
         run: cmake --build build/host --target ps5lm_shaders
       - name: Engine compiles with the console flags (no GPU in CI; scripts/console/smoke.sh is the functional gate)
         run: |
           cmake -S runtime -B build/ps5 -G Ninja -DCMAKE_CXX_COMPILER=g++-14 -DPS5LM_BUILD_BENCH=OFF
           cmake --build build/ps5 --target flash_decode
+      - name: GLM and DeepSeek engines compile
+        run: |
+          cmake -S runtime-glm -B build/glm -G Ninja -DCMAKE_CXX_COMPILER=g++-14 -DPS5LM_BUILD_BENCH=ON
+          cmake --build build/glm --target glm_flash_decode
+          cmake -S runtime-ds -B build/ds -G Ninja -DCMAKE_CXX_COMPILER=g++-14 -DPS5LM_BUILD_BENCH=ON
+          cmake --build build/ds --target ds_decode
+      - name: Qwen4 engine, shaders and portable tests (slot cache, quant, KV pager and session store)
+        run: |
+          cmake -S runtime-qwen4 -B build/qwen4 -G Ninja -DCMAKE_CXX_COMPILER=g++-14 -DPS5LM_NATIVE=OFF
+          cmake --build build/qwen4
+          ctest --test-dir build/qwen4 -j 2 --output-on-failure
+          build/qwen4/test_kv_decode build/qwen4/shaders build/qwen4/standin   # ctest accepts a skip, this does not
       - name: Shell scripts
         run: shellcheck -S error scripts/*.sh scripts/console/*.sh ps5/appliance/*.sh

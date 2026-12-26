@@ -33,6 +33,16 @@ static std::vector<int64_t> parse_ids(const std::string& s) {
 
 static bool g_wide = true;   // wide (layer-major) prefill for prompts; --no-wide = one decode step per prompt token
 
+static bool read_line(std::string& line) {   // a command of any length (a long prompt is one line of ids, over 1 MB)
+    char b[1 << 16];
+    line.clear();
+    while (std::fgets(b, sizeof b, stdin)) {
+        line += b;
+        if (!line.empty() && line.back() == '\n') return true;
+    }
+    return !line.empty();
+}
+
 static bool cancel_pending() {   // a pending "X" on stdin (read and consumed); other lines are not expected mid-generation
     pollfd pf{0, POLLIN, 0};
     if (::poll(&pf, 1, 0) <= 0) return false;
@@ -43,7 +53,15 @@ static bool cancel_pending() {   // a pending "X" on stdin (read and consumed); 
 
 static uint32_t sample(std::vector<float>& lg, double t, double tp, int tk, double mp, double rp, double pp, double fp,
                        const std::vector<int64_t>& ctx, const std::unordered_map<int64_t, int>& gen_cnt, std::mt19937_64& rng) {
-    if (rp != 1.0) for (int64_t id : ctx) { float& x = lg[size_t(id)]; x = x > 0 ? float(x / rp) : float(x * rp); }   // prompt + output
+    if (rp != 1.0) {   // once per distinct token of prompt + output, however often it occurs (HF / vLLM)
+        std::vector<bool> seen(lg.size());
+        for (int64_t id : ctx) {
+            if (id < 0 || size_t(id) >= lg.size() || seen[size_t(id)]) continue;   // negative / large: image tokens (virtual ids)
+            seen[size_t(id)] = true;
+            float& x = lg[size_t(id)];
+            x = x > 0 ? float(x / rp) : float(x * rp);
+        }
+    }
     for (auto& [id, c] : gen_cnt) lg[size_t(id)] -= float(pp + fp * c);                                            // output only (S34)
     if (t <= 0) return uint32_t(std::max_element(lg.begin(), lg.end()) - lg.begin());
     std::vector<std::pair<float, uint32_t>> c(lg.size());
@@ -79,10 +97,8 @@ static int serve_loop(const ps5lm::glm::Options& o) {
     std::vector<float> lg;
     uint64_t nreq = 0;
     std::string line;
-    char lbuf[1 << 20];
     using C = std::chrono::steady_clock;
-    while (std::fgets(lbuf, sizeof lbuf, stdin)) {
-        line.assign(lbuf);
+    while (read_line(line)) {
         while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
         if (line.empty() || line == "X") continue;
         if (line == "Q") break;   // server shutdown
@@ -97,7 +113,10 @@ static int serve_loop(const ps5lm::glm::Options& o) {
         std::istringstream ss(line.substr(1));
         std::string tok;
         while (ss >> tok) { const size_t q = tok.find('='); if (q != std::string::npos) kv[tok.substr(0, q)] = tok.substr(q + 1); }
-        auto num = [&](const char* k, double d) { auto it = kv.find(k); return it == kv.end() || it->second.empty() ? d : std::stod(it->second); };
+        auto num = [&](const char* k, double d) { auto it = kv.find(k); if (it == kv.end()) return d;
+            char* end = nullptr;
+            const double v = std::strtod(it->second.c_str(), &end);
+            return end == it->second.c_str() || *end || !std::isfinite(v) ? d : v; };   // not a number: the default, not an exception
         const std::vector<int64_t> ids = parse_ids(kv["ids"]), stops = parse_ids(kv["stop"]);
         const int n_max = int(num("n", 256));
         std::mt19937_64 rng(uint64_t(num("s", 0)));

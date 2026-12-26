@@ -105,7 +105,9 @@ All 12 layers look alike (never 3.2-4.4%, window 15-36%). A hot set that keeps w
 misses 4.3% of selections: about 22 blocks per layer per token, 262 per token, 0.55 MB of reads (9 MB/s at 17 tok/s).
 The drive can do that without trouble. Tiering is viable on the access pattern.
 
-**Why it is not built (S32):** the elastic KV takes its pages from retired expert slots and gives slots back only
+**Built 2026-12-26 as an option (`--kv-page`), not yet measured on the console: [`KV-PAGING.md`](KV-PAGING.md).**
+
+**Why it was not built in S32:** the elastic KV takes its pages from retired expert slots and gives slots back only
 when the whole context shrinks back to `kv_base` (`ek_shrink` -> `ek_return_all`); pages freed in between only go to
 `ek_free_` for later KV growth. Compacting a 123k context after its prefill would therefore stop further slot loss but
 return no slot to the expert pool. The decode would not get faster. The build needs, on top of the slot-table attention

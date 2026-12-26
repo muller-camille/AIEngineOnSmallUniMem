@@ -263,7 +263,7 @@ public:
 
     struct SlotState {
         uint32_t pos = 0;
-        std::array<uint32_t, 2> hist{0, 0};
+        std::array<uint32_t, 2> hist{EmbedNgramLoader::EOS, EmbedNgramLoader::EOS};  // like emb.reset_context()
     };
     std::array<SlotState, 4> slots{};
     uint32_t slot_ctx = 0;
@@ -422,32 +422,144 @@ public:
     void spill_write_guard(uint32_t pos0, uint32_t nb) {
         if (kv_spill.active) kv_spill.ensure_write_range(pos0, nb);
     }
-    // Burst-copy the GPU-mapped sel region to local RAM first: the CPU-mapped GDDR6
-    // view is not cacheable, so per-element loads run ~100x slower than a memcpy.
     std::vector<uint32_t> spill_sel_local;
-    void spill_sel_guard(const uint32_t* sel_gpu, uint32_t pos0, uint32_t nb) {
+
+    // Decode past the RAM window: every QSA layer has its own selection, so each pass stops between a layer's block
+    // selection and its attention, loads what that layer selected, and goes on. Without evicted blocks there is no stop
+    // and the one-submit command buffers are used.
+    struct KvSegs {  // a pass recorded once, split at the stops
+        std::vector<VkCommandBuffer> cbs;
+        std::vector<std::array<uint32_t, 2>> sel;  // tokens [b0, b1) whose selections are loaded after cbs[i]
+    };
+    struct KvCut {
+        bool on = false;
+        uint32_t pos = 0, nb = 1, grp = 1;
+        KvSegs* rec = nullptr;  // recording a KvSegs; null = submit at once (hybrid passes, --prof)
+    } kv_cut;
+    std::unordered_map<uint32_t, KvSegs> kv_segs;
+    void kv_cut_begin(uint32_t pos0, uint32_t nb, KvSegs* rec = nullptr) {
+        kv_cut = {};
         if (!kv_spill.has_spilled() || !opt.sparse_idx) return;
-        if (spill_sel_local.size() < nb * 2052u) spill_sel_local.resize(nb * 2052u);
-        std::memcpy(spill_sel_local.data(), sel_gpu, nb * 2052u * 4ull);
-        for (uint32_t b = 0; b < nb; ++b) kv_spill.ensure_selected_tokens(spill_sel_local.data() + b * 2052u, pos0 + b);
+        // all selections of a verify pass at once, or token by token if the window might not hold them together
+        kv_cut = {true, pos0, nb, kv_spill.res_blocks >= nb * 514u + 16u ? nb : 1u, rec};
     }
-    void spill_prefill_sel_guard(uint32_t pos0, uint32_t nb, uint32_t mtp_count) {
-        if (!kv_spill.has_spilled() || !opt.sparse_idx) return;
-        auto t0 = std::chrono::steady_clock::now();
-        const uint32_t n_l = 10u + (opt.mtp ? 1u : 0u);
-        const uint32_t bmp_words = idx_bmp_words();
-        std::vector<uint32_t> bmp;
-        for (uint32_t l = 0; l < n_l; ++l) {
-            const uint32_t lnb = (l < 10u || mtp_count == 0) ? nb : mtp_count;
-            if (lnb == 0) continue;
-            if (bmp.size() < bmp_words) bmp.assign(bmp_words, 0);
-            // Burst-read the GPU-mapped per-layer distinct-block bitmap (not the 2 MiB sel region:
-            // per-element loads on the non-cacheable GDDR6 view run ~100x slower than memcpy).
-            std::memcpy(bmp.data(), static_cast<uint8_t*>(idx_bmp_buf.map) + uint64_t(l) * bmp_words * 4ull, bmp_words * 4ull);
-            kv_spill.bitmap_union_load(bmp.data(), bmp_words, pos0);
+    void kv_load_selected(uint32_t b0, uint32_t b1) {
+        // Burst-copy the GPU-mapped sel region to local RAM first: the CPU-mapped GDDR6
+        // view is not cacheable, so per-element loads run ~100x slower than a memcpy.
+        if (spill_sel_local.size() < 4u * 2052u) spill_sel_local.resize(4u * 2052u);
+        std::memcpy(spill_sel_local.data() + b0 * 2052u, static_cast<const uint8_t*>(scratch_buf.map) + sc.idx_sel + b0 * 2052ull * 4ull, (b1 - b0) * 2052ull * 4ull);
+        const uint32_t* sels[4] = {};
+        uint32_t bases[4] = {}, poses[4] = {};
+        for (uint32_t b = 0; b < kv_cut.nb; ++b) {  // the blocks being written stay pinned for all tokens of the pass
+            poses[b] = kv_cut.pos + b;
+            if (b >= b0 && b < b1) sels[b] = spill_sel_local.data() + b * 2052u;
         }
-        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        if (ms > 25.0) std::fprintf(stderr, "[qwen4] prefill sel guard slow: %.1f ms (pos=%u nb=%u)\n", ms, pos0, nb);
+        kv_spill.ensure_selected_tokens_batch(sels, bases, poses, kv_cut.nb);
+    }
+    void emit_kv_cut(VkCommandBuffer& c, uint32_t b0, uint32_t b1) {
+        if (!kv_cut.on) return;
+        vk::Ctx::barrier(c);
+        emit_host_read_barrier(c);
+        vk::Ctx::end(c);
+        if (kv_cut.rec) {
+            c = ctx.cmd();
+            kv_cut.rec->cbs.push_back(c);
+            kv_cut.rec->sel.push_back({b0, b1});
+            vk::Ctx::begin(c, false);
+        } else {
+            ctx.submit(c, fence);
+            ctx.wait_spin(fence);
+            kv_load_selected(b0, b1);
+            vkResetCommandBuffer(c, 0);
+            vk::Ctx::begin(c, true);
+        }
+    }
+    // Run a pass whose recorder calls emit_kv_cut(): recorded on first use, key = which pass.
+    template <class Rec>
+    void run_kv_segs(uint32_t key, uint32_t pos0, uint32_t nb, Rec&& record) {
+        KvSegs& g = kv_segs[key];
+        kv_cut_begin(pos0, nb, &g);
+        if (g.cbs.empty()) {
+            g.cbs.push_back(ctx.cmd());
+            vk::Ctx::begin(g.cbs[0], false);
+            record(g.cbs[0]);
+            vk::Ctx::end(g.cbs.back());
+        }
+        for (size_t i = 0; i < g.cbs.size(); ++i) {
+            ctx.submit(g.cbs[i], fence);
+            ctx.wait_spin(fence);
+            if (i < g.sel.size()) kv_load_selected(g.sel[i][0], g.sel[i][1]);
+        }
+        kv_cut = {};
+    }
+    // Prefill past the RAM window: the same stop per QSA layer. If the window cannot hold what all tokens of the chunk
+    // selected, the attention runs for as many tokens at a time as it can hold.
+    bool pf_cut = false;
+    std::vector<uint32_t> pf_bmp, pf_sel_local;
+    // blk_base / blks: first logical block and number of blocks of the conversation (one agent: the whole context).
+    void emit_qsa_attn_pf(VkCommandBuffer c, PcQsa q, uint32_t sub_idx, uint32_t nb, uint32_t pos, uint32_t blk_base, uint32_t blks) {
+        q.mode = 1;
+        if (!pf_cut) {
+            vk::Ctx::dispatch(c, pQsa, &q, 2, nb, 1);
+            vk::Ctx::barrier(c);
+            return;
+        }
+        auto flush = [&] {
+            emit_host_read_barrier(c);
+            vk::Ctx::end(c);
+            ctx.submit(c, fence);
+            ctx.wait_spin(fence);
+            vkResetCommandBuffer(c, 0);
+            vk::Ctx::begin(c, true);
+        };
+        flush();
+        const uint32_t words = (blks + 31u) / 32u, cap = kv_spill.res_blocks - 16u;
+        auto count = [](const std::vector<uint32_t>& m) { uint32_t n = 0; for (uint32_t v : m) n += uint32_t(__builtin_popcount(v)); return n; };
+        // Blocks every group needs: the ones this chunk writes, and all of them for tokens that attend densely.
+        std::vector<uint32_t> base(words, 0u);
+        for (uint32_t b = pos >> 2u; b <= (pos + nb - 1u) >> 2u; ++b) base[b >> 5u] |= 1u << (b & 31u);
+        if (pos <= 2051u) for (uint32_t b = 0; b <= std::min(pos + nb - 1u, 2051u) >> 2u; ++b) base[b >> 5u] |= 1u << (b & 31u);
+        pf_bmp.resize(words);
+        std::memcpy(pf_bmp.data(), static_cast<const uint8_t*>(idx_bmp_buf.map) + uint64_t(sub_idx) * uint64_t(idx_bmp_words()) * 4ull, words * 4ull);
+        for (uint32_t w = 0; w < words; ++w) pf_bmp[w] |= base[w];
+        const bool split = count(pf_bmp) > cap;
+        if (split) {
+            pf_sel_local.resize(nb * 2052u);
+            std::memcpy(pf_sel_local.data(), static_cast<const uint8_t*>(pf_buf.map) + pf.idx_sel, nb * 2052ull * 4ull);
+        }
+        for (uint32_t t0 = 0; t0 < nb;) {
+            uint32_t t1 = nb;
+            if (split) {
+                pf_bmp = base;
+                uint32_t n = count(pf_bmp);
+                for (t1 = t0; t1 < nb; ++t1) {
+                    const uint32_t* sel = pf_sel_local.data() + t1 * 2052u;
+                    const uint32_t cnt = std::min(sel[0], 2051u), n0 = n;
+                    std::vector<uint32_t> added;
+                    for (uint32_t i = 1; i <= cnt; ++i) {
+                        const uint32_t b = sel[i] >> 2u;
+                        if (b >= blks || (pf_bmp[b >> 5u] >> (b & 31u) & 1u)) continue;
+                        pf_bmp[b >> 5u] |= 1u << (b & 31u);
+                        added.push_back(b);
+                    }
+                    n = n0 + uint32_t(added.size());
+                    if (n > cap && t1 > t0) {
+                        for (uint32_t b : added) pf_bmp[b >> 5u] &= ~(1u << (b & 31u));
+                        break;
+                    }
+                }
+            }
+            if (t0 > 0) flush();  // the group before is done with its blocks
+            kv_spill.bitmap_union_load_slot(blk_base, pf_bmp.data(), words, pos, nb);
+            PcQsa g = q;
+            g.qg_ptr += uint64_t(t0) * 8192ull * 4ull;
+            g.out_ptr += uint64_t(t0) * 4096ull * 4ull;
+            g.sel_ptr += uint64_t(t0) * 2052ull * 4ull;
+            g.pos_ptr += uint64_t(t0) * 4ull;
+            vk::Ctx::dispatch(c, pQsa, &g, 2, t1 - t0, 1);
+            vk::Ctx::barrier(c);
+            t0 = t1;
+        }
     }
     void spill_write_guard_batch(const uint32_t* slot_ids, uint32_t nb) {
         if (!kv_spill.active || nb == 0) return;
@@ -459,30 +571,19 @@ public:
     void spill_write_guard_slot(uint32_t s, uint32_t pos0, uint32_t nb) {
         if (kv_spill.active && nb > 0) kv_spill.ensure_write_range(s * slot_ctx + pos0, nb);
     }
-    void spill_sel_guard_batch(const uint32_t* sel_gpu, const uint32_t* slot_ids, uint32_t nb) {
-        if (!kv_spill.has_spilled() || !opt.sparse_idx || nb == 0) return;
-        if (spill_sel_local.size() < nb * 2052u) spill_sel_local.resize(nb * 2052u);
-        std::memcpy(spill_sel_local.data(), sel_gpu, nb * 2052u * 4ull);
+    // Loads the selections of tokens [b0, b1); the blocks being written stay pinned for all nb agents.
+    void spill_sel_guard_batch(const uint32_t* sel_gpu, const uint32_t* slot_ids, uint32_t nb, uint32_t b0, uint32_t b1) {
+        if (spill_sel_local.size() < 4u * 2052u) spill_sel_local.resize(4u * 2052u);
+        std::memcpy(spill_sel_local.data() + b0 * 2052u, sel_gpu + b0 * 2052u, (b1 - b0) * 2052u * 4ull);
         const uint32_t sblks = slot_ctx / 4u;
-        const uint32_t* sels[4];
+        const uint32_t* sels[4] = {};
         uint32_t bases[4], poses[4];
         for (uint32_t b = 0; b < nb; ++b) {
-            sels[b]  = spill_sel_local.data() + b * 2052u;
+            if (b >= b0 && b < b1) sels[b] = spill_sel_local.data() + b * 2052u;
             bases[b] = slot_ids[b] * sblks;
             poses[b] = slots[slot_ids[b]].pos;
         }
         kv_spill.ensure_selected_tokens_batch(sels, bases, poses, nb);
-    }
-    std::vector<uint32_t> spill_bmp_local;
-    void spill_prefill_layer_guard_slot(uint32_t s, uint32_t sub_idx, uint32_t pos0, uint32_t csz) {
-        if (!kv_spill.has_spilled() || !opt.sparse_idx || csz == 0) return;
-        const uint32_t sblks = slot_ctx / 4u;
-        const uint32_t slot_bmp_words = (sblks + 31u) / 32u;
-        if (spill_bmp_local.size() < slot_bmp_words) spill_bmp_local.resize(slot_bmp_words);
-        std::memcpy(spill_bmp_local.data(),
-                    static_cast<const uint8_t*>(idx_bmp_buf.map) + uint64_t(sub_idx) * uint64_t(idx_bmp_words()) * 4ull,
-                    uint64_t(slot_bmp_words) * 4ull);
-        kv_spill.bitmap_union_load_slot(s * sblks, spill_bmp_local.data(), slot_bmp_words, pos0, csz);
     }
 
     // -- M2b persistent session store data path (no-ops when --kv-store is off) --
@@ -499,7 +600,7 @@ public:
         e.gdn_S = (const uint8_t*)gdn_S_ring[state_idx].map; e.gdn_S_sz = gdn_S_ring[state_idx].size;
         e.gdn_conv = (const uint8_t*)gdn_conv_ring[state_idx].map; e.gdn_conv_sz = gdn_conv_ring[state_idx].size;
         e.ple_conv = (const uint8_t*)ple_conv_ring[state_idx].map; e.ple_conv_sz = ple_conv_ring[state_idx].size;
-        e.hyper = (const uint8_t*)scratch_buf.map + sc.hyper; e.hyper_sz = 8192ull * 4ull;
+        e.hyper = (const uint8_t*)scratch_buf.map + sc.hyper + uint64_t(last_hyper_slot) * 8192ull * 4ull; e.hyper_sz = 8192ull * 4ull;
         return e;
     }
     bool sess_on() const { return sess.on; }
@@ -518,9 +619,17 @@ public:
         const uint32_t r = sess.restore(eh, idx, ck);
         if (r > 0) {
             pos = r; state_idx = 0; last_hyper_slot = 0;
+            if (idx_rk_pos_buf.map)  // the unfinished block is pooled with these positions (stored sessions are text only: index = position)
+                for (uint32_t l = 0; l < (opt.mtp ? 11u : 10u); ++l)
+                    for (uint32_t p = r & ~3u; p < r; ++p) {
+                        const uint32_t v[4] = {p, p, p, 0u};
+                        std::memcpy(static_cast<uint8_t*>(idx_rk_pos_buf.map) + (uint64_t(l) * 1024ull + (p & 1023u)) * 16ull, v, 16);
+                    }
             const auto& t = sess.ss[idx].toks;
             emb.hist[0] = (r >= 2) ? t[r - 2] : 0u;
             emb.hist[1] = (r >= 1) ? t[r - 1] : 0u;
+        } else {
+            reset();  // a failed restore may have written part of the recurrent state
         }
         return r;
     }
@@ -560,11 +669,12 @@ public:
         const bool do_prof = opt.prof && qpool != VK_NULL_HANDLE;
         if (has_pooled_layers) {
             auto tw0 = std::chrono::steady_clock::now();
+            kv_cut_begin(pos, 1);
             run_step_hybrid(state_idx, need_logits);
+            kv_cut = {};
             auto tw1 = std::chrono::steady_clock::now();
             t_gpu += std::chrono::duration<double>(tw1 - tw0).count();
             hybrid_pool.tick();
-            spill_sel_guard(reinterpret_cast<const uint32_t*>(base + sc.idx_sel), pos, 1);
             ++pos;
             last_hyper_slot = 0;
             if (!need_logits) return 0;
@@ -573,7 +683,8 @@ public:
             return next_id;
         }
         VkCommandBuffer run_cb = VK_NULL_HANDLE;
-        if (!do_prof) {
+        const bool cut = kv_spill.has_spilled() && opt.sparse_idx;
+        if (!do_prof && !cut) {
             auto& slot = need_logits ? cb_full[state_idx] : cb_nolog[state_idx];
             if (slot == VK_NULL_HANDLE) {
                 slot = ctx.cmd();
@@ -601,17 +712,22 @@ public:
                     self->prof_recs.push_back({sl ? sl + 1 : nm, idx});
                 }
             };
+            kv_cut_begin(pos, 1);
             record_step_cb(cb, state_idx, need_logits);
+            kv_cut = {};
             vk::Ctx::on_dispatch = nullptr;
             vk::Ctx::on_dispatch_ctx = nullptr;
             vk::Ctx::end(cb);
         }
         auto tw0 = std::chrono::steady_clock::now();
-        ctx.submit(run_cb, fence);
-        ctx.wait_spin(fence);
+        if (run_cb != VK_NULL_HANDLE) {
+            ctx.submit(run_cb, fence);
+            ctx.wait_spin(fence);
+        } else {
+            run_kv_segs(state_idx | (need_logits ? 4u : 0u), pos, 1, [&](VkCommandBuffer c) { record_step_cb(c, state_idx, need_logits); });
+        }
         auto tw1 = std::chrono::steady_clock::now();
         t_gpu += std::chrono::duration<double>(tw1 - tw0).count();
-        spill_sel_guard(reinterpret_cast<const uint32_t*>(base + sc.idx_sel), pos, 1);
         if (do_prof && !prof_recs.empty()) {
             uint32_t n = uint32_t(prof_recs.size()) + 1u;
             auto ts = ctx.read_ts(qpool, n);
@@ -716,6 +832,7 @@ public:
             vk::Ctx::dispatch(c, pQsa, &q0, 18, 1, 1);
             if (opt.sparse_idx) emit_idx_run(c, L, S0 + sc.idx_iqk, S0 + sc.idx_qi, sel_p, S0 + sc.pos_u32, S0 + sc.rope_pos, 1u);
             else vk::Ctx::barrier(c);
+            emit_kv_cut(c, 0, 1);
             PcQsa q1 = q0; q1.mode = 1;
             vk::Ctx::dispatch(c, pQsa, &q1, 2, QSA_SPLITS, 1);
             vk::Ctx::barrier(c);
@@ -860,6 +977,7 @@ public:
                 vk::Ctx::dispatch(c, pQsa, &q0, 18, 1, 1);
                 if (opt.sparse_idx) emit_idx_run(c, L, S0 + sc.idx_iqk, S0 + sc.idx_qi, sel_p, S0 + sc.pos_u32, S0 + sc.rope_pos, 1u);
                 else vk::Ctx::barrier(c);
+                emit_kv_cut(c, 0, 1);
                 PcQsa q1 = q0; q1.mode = 1;
                 vk::Ctx::dispatch(c, pQsa, &q1, 2, QSA_SPLITS, 1);
                 vk::Ctx::barrier(c);
@@ -976,7 +1094,12 @@ public:
             cbp = &cb_mtp_chain;
         }
         if (!exp_resident[NUM_LAYERS]) {
+            kv_cut_begin(mtp_pos, 1);
             run_mtp_hybrid(src_hyper, need_logits);
+            kv_cut = {};
+        } else if (kv_spill.has_spilled() && opt.sparse_idx) {
+            const uint32_t kind = !need_logits ? 0u : (from_trunk ? 4u : 8u);
+            run_kv_segs(64u + kind + (kind == 8u ? 0u : hs), mtp_pos, 1, [&](VkCommandBuffer c) { record_mtp_cb(c, src_hyper, need_logits); });
         } else {
             if (*cbp == VK_NULL_HANDLE) {
                 *cbp = ctx.cmd();
@@ -987,7 +1110,6 @@ public:
             ctx.submit(*cbp, fence);
             ctx.wait_spin(fence);
         }
-        spill_sel_guard(reinterpret_cast<const uint32_t*>(base + sc.idx_sel), mtp_pos, 1);
         if (!need_logits) return 0;
         uint32_t draft_id = 0;
         float sum_exp = 1.0f;
@@ -1023,6 +1145,7 @@ public:
         vk::Ctx::dispatch(cb, pQsa, &q0, 18, 1, 1);
         if (opt.sparse_idx) emit_idx_run(cb, L, S0 + sc.idx_iqk, S0 + sc.idx_qi, sel_p, S0 + sc.mtp_pos_u32, S0 + sc.mtp_rope_pos, 1u);
         else vk::Ctx::barrier(cb);
+        emit_kv_cut(cb, 0, 1);
         PcQsa q1 = q0; q1.mode = 1;
         vk::Ctx::dispatch(cb, pQsa, &q1, 2, QSA_SPLITS, 1);
         vk::Ctx::barrier(cb);
@@ -1126,6 +1249,7 @@ public:
         vk::Ctx::dispatch(cb_mtp, pQsa, &q0, 18, 1, 1);
         if (opt.sparse_idx) emit_idx_run(cb_mtp, L, S0 + sc.idx_iqk, S0 + sc.idx_qi, sel_p, S0 + sc.mtp_pos_u32, S0 + sc.mtp_rope_pos, 1u);
         else vk::Ctx::barrier(cb_mtp);
+        emit_kv_cut(cb_mtp, 0, 1);
         PcQsa q1 = q0; q1.mode = 1;
         vk::Ctx::dispatch(cb_mtp, pQsa, &q1, 2, QSA_SPLITS, 1);
         vk::Ctx::barrier(cb_mtp);
@@ -1215,10 +1339,17 @@ public:
 
         if (has_pooled_layers) {
             auto tw0 = std::chrono::steady_clock::now();
+            kv_cut_begin(pos, nb);
             run_verify_hybrid(state_idx, nb, need_logits);
+            kv_cut = {};
             auto tw1 = std::chrono::steady_clock::now();
             t_gpu += std::chrono::duration<double>(tw1 - tw0).count();
-            spill_sel_guard(reinterpret_cast<const uint32_t*>(base + sc.idx_sel), pos, nb);
+            return;
+        }
+        if (kv_spill.has_spilled() && opt.sparse_idx) {
+            auto tw0 = std::chrono::steady_clock::now();
+            run_kv_segs(128u + nb * 8u + state_idx + (need_logits ? 4u : 0u), pos, nb, [&](VkCommandBuffer c) { record_verify_cb(c, state_idx, nb, need_logits); });
+            t_gpu += std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count();
             return;
         }
 
@@ -1235,7 +1366,6 @@ public:
         ctx.wait_spin(fence);
         auto tw1 = std::chrono::steady_clock::now();
         t_gpu += std::chrono::duration<double>(tw1 - tw0).count();
-        spill_sel_guard(reinterpret_cast<const uint32_t*>(base + sc.idx_sel), pos, nb);
     }
 
     // Commit the first `accepted` tokens (1 <= accepted <= nb) of the last verify_batch call in O(1).
@@ -1282,8 +1412,9 @@ public:
                 }
             }
         }
-        std::memcpy(pbase + pf.pos_u32, &pos, 4);
+        for (uint32_t b = 0; b < nb; ++b) reinterpret_cast<uint32_t*>(pbase + pf.pos_u32)[b] = pos + b;  // kernels read [0]; a split attention starts further in
         spill_write_guard(pos, nb);
+        pf_cut = kv_spill.has_spilled() && opt.sparse_idx;
 
         if (has_pooled_layers) {
             auto tw0 = std::chrono::steady_clock::now();
@@ -1291,16 +1422,16 @@ public:
             auto tw1 = std::chrono::steady_clock::now();
             t_gpu += std::chrono::duration<double>(tw1 - tw0).count();
             hybrid_pool.tick();
-            spill_prefill_sel_guard(pos, nb, mtp_count);
             pos += nb;
             last_hyper_slot = 0;
             if (!need_logits) return 0;
             return argmax_at(0);
         }
 
+        auto tw0 = std::chrono::steady_clock::now();
         VkCommandBuffer run_cb = VK_NULL_HANDLE;
         const bool do_prof = opt.prof && qpool != VK_NULL_HANDLE;
-        const bool can_cache = (!do_prof && !need_logits && nb == pf_max_nb && (mtp_count == 0 || mtp_count == pf_max_nb));
+        const bool can_cache = (!pf_cut && !do_prof && !need_logits && nb == pf_max_nb && (mtp_count == 0 || mtp_count == pf_max_nb));
         if (can_cache) {
             auto& slot = (mtp_count > 0) ? cb_pf_full_mtp[state_idx] : cb_pf_full[state_idx];
             if (slot == VK_NULL_HANDLE) {
@@ -1338,12 +1469,11 @@ public:
             vk::Ctx::end(cb);
         }
 
-        auto tw0 = std::chrono::steady_clock::now();
+        if (!pf_cut) tw0 = std::chrono::steady_clock::now();  // else parts of the chunk already ran while recording
         ctx.submit(run_cb, fence);
         ctx.wait_spin(fence);
         auto tw1 = std::chrono::steady_clock::now();
         t_gpu += std::chrono::duration<double>(tw1 - tw0).count();
-        spill_prefill_sel_guard(pos, nb, mtp_count);
         if (do_prof && !prof_recs.empty()) {
             uint32_t n = uint32_t(prof_recs.size()) + 1u;
             auto ts = ctx.read_ts(qpool, n);
@@ -1659,22 +1789,28 @@ public:
                                           S0 + sc.idx_qi + b * 512ull * 4ull, S0 + sc.idx_sel + b * 2052ull * 4ull,
                                           S0 + sc.pos_u32 + b * 4ull, S0 + sc.rope_pos + b * 16ull, 1u);
                     }
-                    if (kv_spill.has_spilled()) {
+                } else {
+                    vk::Ctx::barrier(cb);
+                }
+                // Past the RAM window: load what this layer selected, agent by agent if the window might not hold it together.
+                const bool cut = kv_spill.has_spilled() && opt.sparse_idx;
+                const uint32_t grp = cut && kv_spill.res_blocks < nb * 514u + 16u ? 1u : nb;
+                for (uint32_t b0 = 0; b0 < nb; b0 += grp) {
+                    const uint32_t b1 = std::min(b0 + grp, nb);
+                    if (cut) {
                         emit_host_read_barrier(cb);
                         vk::Ctx::end(cb);
                         ctx.submit(cb, fence);
                         ctx.wait_spin(fence);
-                        spill_sel_guard_batch(reinterpret_cast<const uint32_t*>(base + sc.idx_sel), slot_ids, nb);
+                        spill_sel_guard_batch(reinterpret_cast<const uint32_t*>(base + sc.idx_sel), slot_ids, nb, b0, b1);
                         vkResetCommandBuffer(cb, 0);
                         vk::Ctx::begin(cb, true);
                     }
-                } else {
+                    for (uint32_t b = b0; b < b1; ++b) { auto q = make_q(b, 1); vk::Ctx::dispatch(cb, pQsa, &q, 2, QSA_SPLITS, 1); }
+                    vk::Ctx::barrier(cb);
+                    for (uint32_t b = b0; b < b1; ++b) { auto q = make_q(b, 2); vk::Ctx::dispatch(cb, pQsa, &q, 16, 1, 1); }
                     vk::Ctx::barrier(cb);
                 }
-                for (uint32_t b = 0; b < nb; ++b) { auto q = make_q(b, 1); vk::Ctx::dispatch(cb, pQsa, &q, 2, QSA_SPLITS, 1); }
-                vk::Ctx::barrier(cb);
-                for (uint32_t b = 0; b < nb; ++b) { auto q = make_q(b, 2); vk::Ctx::dispatch(cb, pQsa, &q, 16, 1, 1); }
-                vk::Ctx::barrier(cb);
                 if (nb == 1u) emit_exl3_lin(cb, L.o_proj, S0 + sc.qsa_o, S0 + sc.block_out);
                 else emit_exl3_lin_nb(cb, nb, L.o_proj, S0 + sc.qsa_o, S0 + sc.block_out);
             }
@@ -1819,8 +1955,9 @@ public:
                 uint32_t rp = slots[s].pos + b;
                 rp_dst[b * 4u + 0u] = rp; rp_dst[b * 4u + 1u] = rp; rp_dst[b * 4u + 2u] = rp; rp_dst[b * 4u + 3u] = 0u;
             }
-            std::memcpy(pbase + pf.pos_u32, &slots[s].pos, 4);
+            for (uint32_t b = 0; b < csz; ++b) reinterpret_cast<uint32_t*>(pbase + pf.pos_u32)[b] = slots[s].pos + b;
             spill_write_guard_slot(s, slots[s].pos, csz);
+            pf_cut = kv_spill.has_spilled() && opt.sparse_idx;
             auto tw0 = std::chrono::steady_clock::now();
             uint32_t ent_cur = 0;
             vkResetCommandBuffer(cb, 0);
@@ -1856,27 +1993,15 @@ public:
                     PcQsa q0{P0 + pf.qkv, P0 + pf.qsa_k, P0 + pf.qsa_v, L.q_norm, L.k_norm, kv_layer_slot(L.sub_idx, s), P0 + pf.gdn_z, 0, P0 + pf.pos_u32, 0, 0, 1e7f, sel_p, 2052u, 0u, kv_map_slot(s), P0 + pf.rope_pos};
                     vk::Ctx::dispatch(cb, pQsa, &q0, 18, csz, 1);
                     if (opt.sparse_idx) {
-                        const bool need_spill = kv_spill.has_spilled() && idx_bmp_buf.size > 0;
-                        const uint64_t bmp_p = need_spill ? idx_bmp_layer(L.sub_idx) : 0ull;
-                        if (need_spill) {
+                        const uint64_t bmp_p = pf_cut ? idx_bmp_layer(L.sub_idx) : 0ull;
+                        if (pf_cut) {
                             const uint32_t slot_bmp_words = ((slot_ctx / 4u) + 31u) / 32u;
                             vkCmdFillBuffer(cb, idx_bmp_buf.buf, uint64_t(L.sub_idx) * uint64_t(idx_bmp_words()) * 4ull, uint64_t(slot_bmp_words) * 4ull, 0);
                             vk::Ctx::barrier(cb);
                         }
                         emit_idx_run_slot(cb, L, s, P0 + pf.idx_iqk, P0 + pf.idx_qi, sel_p, P0 + pf.pos_u32, P0 + pf.rope_pos, csz, bmp_p);
-                        if (need_spill) {
-                            emit_host_read_barrier(cb);
-                            vk::Ctx::end(cb);
-                            ctx.submit(cb, fence);
-                            ctx.wait_spin(fence);
-                            spill_prefill_layer_guard_slot(s, L.sub_idx, slots[s].pos, csz);
-                            vkResetCommandBuffer(cb, 0);
-                            vk::Ctx::begin(cb, true);
-                        }
                     } else vk::Ctx::barrier(cb);
-                    PcQsa q1 = q0; q1.mode = 1;
-                    vk::Ctx::dispatch(cb, pQsa, &q1, 2, csz, 1);
-                    vk::Ctx::barrier(cb);
+                    emit_qsa_attn_pf(cb, q0, L.sub_idx, csz, slots[s].pos, s * (slot_ctx / 4u), slot_ctx / 4u);
                     emit_exl3_lin_pf(cb, csz, L.o_proj, P0 + pf.gdn_z, P0 + pf.block_out, pf.dense_ents_dyn, ent_cur);
                 }
                 emit_hc_inject_pf(cb, csz, P0 + pf.hyper);
@@ -2270,10 +2395,15 @@ private:
                 for (uint32_t b = 0; b < nb; ++b) { auto q = make_q(b, 0); vk::Ctx::dispatch(cb, pQsa, &q, 18, 1, 1); }
                 if (opt.sparse_idx) emit_idx_run(cb, L, S0 + sc.idx_iqk, S0 + sc.idx_qi, S0 + sc.idx_sel, S0 + sc.pos_u32, S0 + sc.rope_pos, nb);
                 else vk::Ctx::barrier(cb);
-                for (uint32_t b = 0; b < nb; ++b) { auto q = make_q(b, 1); vk::Ctx::dispatch(cb, pQsa, &q, 2, QSA_SPLITS, 1); }
-                vk::Ctx::barrier(cb);
-                for (uint32_t b = 0; b < nb; ++b) { auto q = make_q(b, 2); vk::Ctx::dispatch(cb, pQsa, &q, 16, 1, 1); }
-                vk::Ctx::barrier(cb);
+                const uint32_t grp = kv_cut.on ? kv_cut.grp : nb;
+                for (uint32_t b0 = 0; b0 < nb; b0 += grp) {
+                    const uint32_t b1 = std::min(b0 + grp, nb);
+                    emit_kv_cut(cb, b0, b1);
+                    for (uint32_t b = b0; b < b1; ++b) { auto q = make_q(b, 1); vk::Ctx::dispatch(cb, pQsa, &q, 2, QSA_SPLITS, 1); }
+                    vk::Ctx::barrier(cb);
+                    for (uint32_t b = b0; b < b1; ++b) { auto q = make_q(b, 2); vk::Ctx::dispatch(cb, pQsa, &q, 16, 1, 1); }
+                    vk::Ctx::barrier(cb);
+                }
                 emit_exl3_lin_nb(cb, nb, L.o_proj, S0 + sc.qsa_o, S0 + sc.block_out);
             }
             emit_hc_inject_nb(cb, nb);
@@ -2428,10 +2558,15 @@ private:
                 for (uint32_t b = 0; b < nb; ++b) { auto q = make_q(b, 0); vk::Ctx::dispatch(c, pQsa, &q, 18, 1, 1); }
                 if (opt.sparse_idx) emit_idx_run(c, L, S0 + sc.idx_iqk, S0 + sc.idx_qi, S0 + sc.idx_sel, S0 + sc.pos_u32, S0 + sc.rope_pos, nb);
                 else vk::Ctx::barrier(c);
-                for (uint32_t b = 0; b < nb; ++b) { auto q = make_q(b, 1); vk::Ctx::dispatch(c, pQsa, &q, 2, QSA_SPLITS, 1); }
-                vk::Ctx::barrier(c);
-                for (uint32_t b = 0; b < nb; ++b) { auto q = make_q(b, 2); vk::Ctx::dispatch(c, pQsa, &q, 16, 1, 1); }
-                vk::Ctx::barrier(c);
+                const uint32_t grp = kv_cut.on ? kv_cut.grp : nb;
+                for (uint32_t b0 = 0; b0 < nb; b0 += grp) {
+                    const uint32_t b1 = std::min(b0 + grp, nb);
+                    emit_kv_cut(c, b0, b1);
+                    for (uint32_t b = b0; b < b1; ++b) { auto q = make_q(b, 1); vk::Ctx::dispatch(c, pQsa, &q, 2, QSA_SPLITS, 1); }
+                    vk::Ctx::barrier(c);
+                    for (uint32_t b = b0; b < b1; ++b) { auto q = make_q(b, 2); vk::Ctx::dispatch(c, pQsa, &q, 16, 1, 1); }
+                    vk::Ctx::barrier(c);
+                }
                 emit_exl3_lin_nb(c, nb, L.o_proj, S0 + sc.qsa_o, S0 + sc.block_out);
             }
 
@@ -2792,9 +2927,7 @@ private:
                 vk::Ctx::dispatch(cb, pQsa, &q0, 18, nb, 1);
                 if (opt.sparse_idx) emit_idx_run(cb, L, P0 + pf.idx_iqk, P0 + pf.idx_qi, sel_p, P0 + pf.pos_u32, P0 + pf.rope_pos, nb, kv_spill.active ? idx_bmp_layer(L.sub_idx) : 0ull);
                 else vk::Ctx::barrier(cb);
-                PcQsa q1 = q0; q1.mode = 1;
-                vk::Ctx::dispatch(cb, pQsa, &q1, 2, nb, 1);
-                vk::Ctx::barrier(cb);
+                emit_qsa_attn_pf(cb, q0, L.sub_idx, nb, pos, 0u, idx_max_blocks());
                 emit_exl3_lin_pf(cb, nb, L.o_proj, P0 + pf.gdn_z, P0 + pf.block_out, pf.dense_ents_dyn, ent_cur);
             }
             emit_hc_inject_pf(cb, nb, P0 + pf.hyper);
@@ -2831,9 +2964,7 @@ private:
             vk::Ctx::dispatch(cb, pQsa, &q0, 18, mtp_count, 1);
             if (opt.sparse_idx) emit_idx_run(cb, ML, P0 + pf.idx_iqk, P0 + pf.idx_qi, sel_p, P0 + pf.pos_u32, P0 + pf.rope_pos, mtp_count, kv_spill.active ? idx_bmp_layer(ML.sub_idx) : 0ull);
             else vk::Ctx::barrier(cb);
-            PcQsa q1 = q0; q1.mode = 1;
-            vk::Ctx::dispatch(cb, pQsa, &q1, 2, mtp_count, 1);
-            vk::Ctx::barrier(cb);
+            emit_qsa_attn_pf(cb, q0, ML.sub_idx, mtp_count, pos, 0u, idx_max_blocks());
             emit_exl3_lin_pf(cb, mtp_count, ML.o_proj, P0 + pf.gdn_z, P0 + pf.block_out, pf.dense_ents_dyn, ent_cur);
             emit_hc_inject_pf(cb, mtp_count, P0 + pf.mtp_hyper);
             emit_hc_pre_pf(cb, mtp_count, ML.mlp_hc, true, P0 + pf.mtp_hyper);
@@ -2902,9 +3033,7 @@ private:
                 vk::Ctx::dispatch(c, pQsa, &q0, 18, nb, 1);
                 if (opt.sparse_idx) emit_idx_run(c, L, P0 + pf.idx_iqk, P0 + pf.idx_qi, sel_p, P0 + pf.pos_u32, P0 + pf.rope_pos, nb, kv_spill.active ? idx_bmp_layer(L.sub_idx) : 0ull);
                 else vk::Ctx::barrier(c);
-                PcQsa q1 = q0; q1.mode = 1;
-                vk::Ctx::dispatch(c, pQsa, &q1, 2, nb, 1);
-                vk::Ctx::barrier(c);
+                emit_qsa_attn_pf(c, q0, L.sub_idx, nb, pos, 0u, idx_max_blocks());
                 emit_exl3_lin_pf(c, nb, L.o_proj, P0 + pf.gdn_z, P0 + pf.block_out, ents_off, ent_cur);
             }
 
@@ -2944,9 +3073,7 @@ private:
             vk::Ctx::dispatch(c, pQsa, &q0, 18, mtp_count, 1);
             if (opt.sparse_idx) emit_idx_run(c, ML, P0 + pf.idx_iqk, P0 + pf.idx_qi, sel_p, P0 + pf.pos_u32, P0 + pf.rope_pos, mtp_count, kv_spill.active ? idx_bmp_layer(ML.sub_idx) : 0ull);
             else vk::Ctx::barrier(c);
-            PcQsa q1 = q0; q1.mode = 1;
-            vk::Ctx::dispatch(c, pQsa, &q1, 2, mtp_count, 1);
-            vk::Ctx::barrier(c);
+            emit_qsa_attn_pf(c, q0, ML.sub_idx, mtp_count, pos, 0u, idx_max_blocks());
             emit_exl3_lin_pf(c, mtp_count, ML.o_proj, P0 + pf.gdn_z, P0 + pf.block_out, ents_off, ent_cur);
             emit_hc_inject_pf(c, mtp_count, P0 + pf.mtp_hyper);
             emit_hc_pre_pf(c, mtp_count, ML.mlp_hc, true, P0 + pf.mtp_hyper);
@@ -3458,7 +3585,7 @@ private:
         pf.lin_yt2       = palloc(B * 4096 * 4);
         pf.lin_yt3       = palloc(B * 512 * 4);
         pf.lin_yt4       = palloc(B * 640 * 4);
-        pf.pos_u32       = palloc(16);
+        pf.pos_u32       = palloc(B * 4);
         pf.rope_pos      = palloc(B * 16);
         pf.dense_plist   = palloc(4 * B * 4);
         pf.dense_ents_full = palloc(2048 * sizeof(XlEnt));
@@ -3495,6 +3622,7 @@ private:
                 std::fprintf(stderr, "[qwen4] auto max_ctx=%u (kv=%u-bit %llu B/pos/L, sparse=%d, MemAvailable+GPUReclaim - 256 MiB reserve = %.0f MiB usable)\n",
                              opt.max_ctx, opt.kv_bits, (unsigned long long)kv_pos_bytes(), opt.sparse_idx ? 1 : 0, double(usable_b) / (1 << 20));
             }
+            opt.max_ctx = std::max<uint32_t>(opt.max_ctx, 4096u);  // the four agent slots need 1024 each
             res_ctx = opt.max_ctx;
         } else {
             // NVMe spill: max_ctx = logical context (up to 1M, NVMe-backed), res_ctx = RAM-resident window
