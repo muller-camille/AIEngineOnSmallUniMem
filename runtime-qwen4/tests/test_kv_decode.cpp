@@ -1,6 +1,6 @@
 // Decode and prefill past the RAM window: does every attention layer see every block it selected? Runs the engine's own step(),
-// verify_batch(), mtp_step() and prefill_chunk() on any Vulkan 1.3 device (lavapipe is enough) with a generated empty model and stand-in
-// kernels (tests/standin) that count rows they cannot see. argv: directory of the real .spv files (for the names),
+// verify_batch(), mtp_step(), prefill_chunk(), batch_step() and prefill_slot() on any Vulkan 1.3 device (lavapipe is
+// enough) with a generated empty model and stand-in kernels (tests/standin) that count rows they cannot see. argv: directory of the real .spv files (for the names),
 // directory of the stand-ins. Exit 77 = skipped.
 #include "ps5lm/qwen4_flash.hpp"
 
@@ -86,18 +86,18 @@ struct Run {
     uint32_t tok() { return rng() % 1000; }
     uint32_t* st(uint32_t q) { return static_cast<uint32_t*>(e.trunk_buf.map) + 1024 * (2 + q); }  // q = 0..9 trunk, 10 MTP
     void mtp_rows(uint32_t p0, uint32_t p1) { for (uint32_t p = p0; p < p1; ++p) e.mtp_step(tok(), p, true, false); }
-    void report(const char* what, uint32_t at = 0) {  // at = 4: prefill counters
+    void report(const char* what, uint32_t at = 0, uint32_t nq = 11) {  // at = 4: prefill counters
         uint64_t rows = 0, cold = 0, wrong = 0, lost = 0;
         uint32_t bad = 0;
-        for (uint32_t q = 0; q < 11; ++q) {
+        for (uint32_t q = 0; q < nq; ++q) {
             const uint32_t* s = st(q);
             CHECK(s[at] > 0);
             rows += s[at]; cold += s[at + 1]; wrong += s[at + 2]; lost += s[3];
             bad += s[at + 1] || s[at + 2] || s[3];
         }
         const uint64_t loads = e.kv_spill.stat_loads;
-        std::printf("  %-28s %9llu rows selected, %8llu not in memory (%.1f%%), %llu wrong, %llu not written, %u of 11 layers affected, %llu blocks loaded\n", what,
-                    (unsigned long long)rows, (unsigned long long)cold, 100.0 * double(cold) / double(rows), (unsigned long long)wrong, (unsigned long long)lost, bad,
+        std::printf("  %-28s %9llu rows selected, %8llu not in memory (%.1f%%), %llu wrong, %llu not written, %u of %u layers affected, %llu blocks loaded\n", what,
+                    (unsigned long long)rows, (unsigned long long)cold, 100.0 * double(cold) / double(rows), (unsigned long long)wrong, (unsigned long long)lost, bad, nq,
                     (unsigned long long)(loads - loads0));
         ok = ok && !bad;
         clear();
@@ -105,16 +105,48 @@ struct Run {
     uint64_t loads0 = 0;
     void clear() { for (uint32_t q = 0; q < 11; ++q) std::memset(st(q), 0, 32); loads0 = e.kv_spill.stat_loads; }
 
-    bool go(uint32_t n) {
-        for (; e.pos < n; e.pos += 4) {  // what a prefill leaves behind (the content is defined in standin/qsa.comp)
-            e.kv_spill.ensure_write_range(e.pos, 4);
-            const uint32_t s = static_cast<uint32_t*>(e.kv_map_buf.map)[e.pos / 4];
+    void fill(uint32_t base, uint32_t p0, uint32_t p1) {  // what a prefill leaves behind (the content is defined in standin/qsa.comp)
+        for (uint32_t p = p0; p < p1; p += 4) {
+            e.kv_spill.ensure_write_range(base + p, 4);
+            const uint32_t s = static_cast<uint32_t*>(e.kv_map_buf.map)[(base + p) / 4];
             for (uint32_t q = 0; q < 11; ++q)
                 for (uint32_t j = 0; j < 4; ++j) {
                     auto* row = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(q < 10 ? e.qsa_kv_buf.map : e.mtp_kv_buf.map) + (uint64_t(q % 10) * e.res_ctx + s * 4 + j) * 528);
-                    for (uint32_t i = 0; i < 132; ++i) row[i] = ((e.pos + j) * 2654435761u) ^ ((q + 1) << 24) ^ (i * 40503u);
+                    for (uint32_t i = 0; i < 132; ++i) row[i] = ((p + j) * 2654435761u) ^ ((q + 1) << 24) ^ (i * 40503u);
                 }
         }
+    }
+
+    bool agents(uint32_t n) {  // four conversations in one window
+        e.reset();
+        for (uint32_t s = 0; s < 4; ++s) {
+            fill(s * e.slot_ctx, 0, n);
+            e.slots[s].pos = n;
+        }
+        CHECK(e.kv_spill.has_spilled());
+        clear();
+        for (int hybrid = 0; hybrid < 2; ++hybrid) {
+            e.has_pooled_layers = hybrid;
+            for (uint32_t nb = 1; nb <= 4; ++nb)
+                for (int i = 0; i < 2; ++i) {
+                    const uint32_t ids[4] = {0, 1, 2, 3}, t[4] = {tok(), tok(), tok(), tok()};
+                    e.batch_step(ids + (4 - nb), t, nb, i > 0);
+                }
+            report(hybrid ? "4 agents, step, hybrid" : "4 agents, step", 0, 10);
+            for (uint32_t s = 0; s < 4; ++s) {
+                std::vector<uint32_t> t(27);
+                for (auto& x : t) x = tok();
+                e.prefill_slot(s, t.data(), 27, s & 1);
+            }
+            report(hybrid ? "4 agents, prefill, hybrid" : "4 agents, prefill", 4, 10);
+        }
+        e.has_pooled_layers = false;
+        return ok;
+    }
+
+    bool go(uint32_t n) {
+        fill(0, e.pos, n);
+        e.pos = n;
         CHECK(e.kv_spill.has_spilled());
         clear();
         for (int mode = 0; mode < 3; ++mode) {  // recorded once, recorded each time (experts on the SSD), profiled
@@ -170,7 +202,7 @@ int main(int argc, char** argv) {
             CHECK(r.e.res_ctx == win);
             const uint32_t ctx = 24000;
             std::printf("window %u tokens, context %u, %s:\n", win, ctx, r.e.ctx.props.deviceName);
-            if (!r.go(ctx)) rc = 1;
+            if (!r.go(ctx) || !r.agents(7000)) rc = 1;
         }
     } catch (const std::exception& ex) { std::fprintf(stderr, "FAIL: %s\n", ex.what()); rc = 1; }
     fs::remove_all(d);

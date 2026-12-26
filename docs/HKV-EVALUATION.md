@@ -94,10 +94,12 @@ Same test, with 16-token chunks:
 Not run on the console. The cost there is one more submit and wait per QSA layer and chunk, and more of both, with repeated
 reads, when a chunk has to be split. A larger window or a smaller `--prefill-chunk` avoids the split.
 
-## Open: several agents and a small window
+## Fixed: several agents and a small window
 
-`prefill_slot()` already loads before each layer's attention, but it does not split a chunk: blocks beyond the window are
-skipped silently. This needs one chunk to select more distinct blocks than the window holds. From reading the code.
+Both paths loaded each layer's blocks before its attention, but not when they did not fit the window together:
+`prefill_slot()` silently skipped the blocks beyond it, and `batch_step()` failed with "no unpinned slot available" (4 agents
+need up to 2,056 blocks, 8,224 tokens). Now the prefill splits the chunk like `prefill_chunk()` does, and the step loads agent by agent.
+`test_kv_decode` covers both with 4 conversations of 7,000 tokens.
 
 ## The 125B engine
 
