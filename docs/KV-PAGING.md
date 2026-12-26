@@ -1,6 +1,7 @@
 # KV paging for the 125B engine (2026-12-26)
 
-**State: built, off by default, never run on the console.** `--kv-page N` turns it on. The tests below ran on a software
+**State: built, off by default, never run on the console.** `--kv-page N` turns it on (before the fix in
+BUG-REVIEW-2026-12-26.md it was always refused). The tests below ran on a software
 Vulkan driver without the model, so correctness of the paging is tested and speed is not.
 
 During a long reply in a long context, the K/V rows of old positions leave memory and the expert pool gets their slots
