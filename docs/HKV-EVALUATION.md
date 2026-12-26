@@ -52,18 +52,35 @@ cmake --build ~/ps5lm/build-qwen4 --target kv_store_bench
 QWEN4_KV_IO=serial ~/ps5lm/build-qwen4/kv_store_bench ~/ps5lm && ~/ps5lm/build-qwen4/kv_store_bench ~/ps5lm
 ```
 
-## Open: single-agent decode loads cold blocks for one layer only
+## Fixed: single-agent decode loaded cold blocks for one layer only
 
-Found by reading the code, not measured. In `step()` and `verify_batch()` all ten QSA layers write their selection to the
-same `sc.idx_sel` region, and `spill_sel_guard` reads it once, after the step. So past the RAM window:
+All ten QSA layers write their selection to the same `sc.idx_sel` region, and the loader read it once, after the pass. So
+past the RAM window only the last layer's missing blocks were loaded, one token late; the shader skipped what the other
+nine had selected. The MTP layer also got its blocks one draft late.
 
-- only the last QSA layer's missing blocks are loaded; what the other nine selected stays cold and the shader skips it;
-- even that layer gets them one token late.
+Now `step()`, `verify_batch()` and `mtp_step()` stop in every QSA layer between the selection and the attention, load what
+that layer selected, and go on (`emit_kv_cut`). The split command buffers are recorded once. While nothing has been evicted
+there is no stop, and the one-submit command buffers run as before. A verify pass loads the selections of its 2-4 tokens
+together, or token by token if the window is too small to hold them.
 
-Prefill (per-layer bitmaps) and batched decode (a guard per layer) do not have the first problem. HKV reads each layer's
-selection before that layer's attention. The likely fix is the prefill's per-layer bitmaps in the decode command buffers,
-or the batch path's guard per layer whenever something has spilled. Both change GPU command recording and need the
-console: a needle test beyond `res_ctx` (`QWEN4_RES_CTX_CAP` makes the window small) should show the difference.
+`tests/test_kv_decode.cpp` runs the engine's own decode on a software Vulkan driver with an empty model and stand-in
+kernels that count the selected rows they cannot see. The selections are pseudo-random with little overlap between layers,
+which is harsher than a real conversation:
+
+| 24,000 tokens, selected rows not in memory | before | after |
+|---|---|---|
+| 4,096-token window | 70-72% | 0 |
+| 12,288-token window | 39-42% | 0 |
+
+Not run on the console. There it costs one more submit and wait per QSA layer and pass, plus the reads that used to be left
+out, so decode past the window will be slower. To check: a needle test beyond the window (`QWEN4_RES_CTX_CAP=16384` makes
+the window small), and tok/s before and after.
+
+## Open: a long prefill gets its cold blocks one chunk late
+
+Found by reading the code, not measured. `prefill_chunk()` loads the blocks of all layers, but after the chunk has run
+(`spill_prefill_sel_guard`), so a block that is cold when a chunk selects it is skipped in that chunk. `prefill_slot()`
+(several agents) loads before each layer's attention.
 
 ## The 125B engine
 

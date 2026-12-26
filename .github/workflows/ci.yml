@@ -50,5 +50,6 @@ jobs:
           cmake -S runtime-qwen4 -B build/qwen4 -G Ninja -DCMAKE_CXX_COMPILER=g++-14 -DPS5LM_NATIVE=OFF
           cmake --build build/qwen4
           ctest --test-dir build/qwen4 --output-on-failure
+          build/qwen4/test_kv_decode build/qwen4/shaders build/qwen4/standin   # ctest accepts a skip, this does not
       - name: Shell scripts
         run: shellcheck -S error scripts/*.sh scripts/console/*.sh ps5/appliance/*.sh

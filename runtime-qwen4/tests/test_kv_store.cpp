@@ -57,7 +57,8 @@ struct Rig {
         std::vector<uint32_t> sel{0};
         for (uint32_t b : blks) for (uint32_t j = 0; j < 4; ++j) sel.push_back(b * 4 + j);
         sel[0] = uint32_t(sel.size() - 1);
-        pg.ensure_selected_tokens(sel.data(), pos);
+        const uint32_t *list = sel.data(), base = 0;
+        pg.ensure_selected_tokens_batch(&list, &base, &pos, 1);
     }
     // Every mapped block is correct, and the maps agree with each other.
     bool consistent() {

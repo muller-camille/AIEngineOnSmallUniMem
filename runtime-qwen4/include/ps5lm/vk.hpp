@@ -219,7 +219,7 @@ struct Ctx {
 
     // Choose a memory type: all `need` flags; prefer `want`; avoid `avoid`.
     uint32_t pick_type(uint32_t bits, VkMemoryPropertyFlags need, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid = 0) const {
-        int best = -1, best_score = -1;
+        int best = -1, best_score = INT32_MIN;  // a type with an unwanted flag beats none
         for (uint32_t t = 0; t < memprops.memoryTypeCount; ++t) {
             if (!(bits & (1u << t))) continue;
             auto f = memprops.memoryTypes[t].propertyFlags;

@@ -49,7 +49,8 @@ int main(int argc, char** argv) {
             sel[0] = uint32_t(sel.size() - 1);
             drop_cache(pg.path);
             t = Clock::now();
-            pg.ensure_selected_tokens(sel.data(), ctx - 1);
+            const uint32_t *list = sel.data(), base = 0, at = ctx - 1;
+            pg.ensure_selected_tokens_batch(&list, &base, &at, 1);
             lat.push_back(ms_since(t));
         }
         std::sort(lat.begin(), lat.end());

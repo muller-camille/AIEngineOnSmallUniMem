@@ -280,43 +280,6 @@ public:
         drain();
     }
 
-    void ensure_selected_tokens(const uint32_t* sel, uint32_t write_pos) {
-        if (!active || !sel) return;
-        uint32_t cnt = sel[0];
-        if (cnt == 0) return;
-        if (cnt > 2051u) {  // impossible by construction (top-512*4 + 3 tail): unread/garbage sel
-            if (stat_warn++ < 64)
-                std::fprintf(stderr, "[qwen4] kv_spill: WARN bad sel cnt=%u @pos=%u (skipping load)\n", cnt, write_pos);
-            return;
-        }
-        ++pin_epoch;
-        // Pin current write block too
-        uint32_t wb = write_pos >> 2u;
-        if (wb < max_blocks && blk_to_slot[wb] >= 0) touch_pin(blk_to_slot[wb]);
-        // First pass: pin already-resident blocks
-        uint32_t prev_b = 0xFFFFFFFFu;
-        for (uint32_t i = 0; i < cnt; ++i) {
-            uint32_t b = sel[1u + i] >> 2u;
-            if (b == prev_b) continue;
-            prev_b = b;
-            int32_t s = blk_to_slot[b];
-            if (s >= 0) touch_pin(s);
-        }
-        // Second pass: load any cold blocks from NVMe
-        prev_b = 0xFFFFFFFFu;
-        for (uint32_t i = 0; i < cnt; ++i) {
-            uint32_t b = sel[1u + i] >> 2u;
-            if (b == prev_b) continue;
-            prev_b = b;
-            // Never-flushed (unwritten) blocks keep kv_map invalid; the QSA shader guard skips them.
-            if (blk_to_slot[b] < 0 && blk_flushed[b]) {
-                uint32_t s = alloc_slot(b);
-                load_block_into_slot(b, s);
-            }
-        }
-        drain();
-    }
-
     // Chunk-union variant: pin/load the distinct blocks marked in the GPU bitmap (per prefill layer).
     void bitmap_union_load(const uint32_t* bmp, uint32_t bmp_words, uint32_t write_pos) {
         if (!active) return;
@@ -342,7 +305,8 @@ public:
         drain();
     }
 
-    // Batched decode: pin all write blocks + selected blocks (and dense prefix if pos <= 2051) across nb slots in one epoch.
+    // Decode: pin all write blocks + selected blocks (and dense prefix if pos <= 2051) of nb tokens in one epoch, then load
+    // the cold ones. A null list pins only that token's write block.
     void ensure_selected_tokens_batch(const uint32_t* const* sels, const uint32_t* blk_bases,
                                       const uint32_t* write_poses, uint32_t nb) {
         if (!active || nb == 0) return;
