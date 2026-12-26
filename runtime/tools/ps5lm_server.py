@@ -19,6 +19,7 @@ import math
 import os
 import re
 import signal
+import select
 import socket
 import subprocess
 import threading
@@ -131,6 +132,8 @@ class Engine:
                 t["gen_tokens"] += int(st.get("gen", 0))
                 t["gen_s"] += float(st.get("gen_s", 0))
                 t["prefill_s"] += float(st.get("prefill_s", 0))
+                if st.get("reason") == "error":   # the engine could not serve this one; it takes the next
+                    raise RuntimeError("engine: " + st.get("msg", "request failed").replace("_", " "))
                 return
 
     def command(self, line):
@@ -585,10 +588,24 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:   # reset, broken pipe, or a client that vanished without either (ETIMEDOUT)
             return False
 
+    _probed = None   # the request whose half-closed connection was probed
+
     def _client_left(self):
         """The client closed a request that has no stream to fail on. MSG_PEEK: a pipelined request stays in the socket."""
         try:
-            return self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+            if self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) != b"":
+                return False
+            # No more input: a closed connection, or a client that only finished sending (HTTP allows it) and waits. An
+            # interim answer tells them apart: clients skip it, a closed connection refuses it (seen at the next look).
+            if self._probed is self.raw_requestline:
+                look = select.poll()
+                look.register(self.connection, 0)   # reports only POLLERR and POLLHUP: refused
+                return bool(look.poll(0))
+            if self.request_version < "HTTP/1.1":   # knows no interim answers
+                return True
+            self._probed = self.raw_requestline
+            self.connection.send(b"HTTP/1.1 100 Continue\r\n\r\n", socket.MSG_DONTWAIT)
+            return False
         except (BlockingIOError, InterruptedError):
             return False
         except OSError:

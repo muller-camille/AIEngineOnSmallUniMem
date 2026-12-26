@@ -11,6 +11,8 @@ LOG=$G/restart.log
 # anchored on the process heads: a shell or script that only MENTIONS the binary path (ssh "bash -c ...", another
 # glm_restart.sh) must never match, or restarts kill their own caller / each other
 ENG='^(sudo )?/[^ ]*/glm_(flash_)?decode( |$)'
+# keep_serving.sh first, or it would start the old server again next to the new one
+sudo pkill -f '^(/usr)?(/bin/)?bash [^ ]*keep_serving\.sh ' 2>/dev/null
 for p in $(pgrep -f "$ENG") $(pgrep -f '^python3 [^ ]*tools/glm_server\.py') $(pgrep -f '^python3 [^ ]*tools/glm_dash\.py') \
          $(pgrep -f '^/[^ ]*/glm_dash_rs( |$)'); do
   [ "$p" = "$$" ] && continue; sudo kill "$p" 2>/dev/null; done
@@ -24,7 +26,9 @@ for i in $(seq 8192); do
 done
 echo "ttm shrink passes $n, after: $(grep MemAvailable /proc/meminfo)" >> $LOG
 cd ~/ps5lm
-nohup python3 ~/ps5lm/src/runtime-glm/tools/glm_server.py --model ~/ps5lm/glm-exl3 --pack-dir $G --bin "$BIN" --shaders ~/ps5lm/build-glm/shaders --port 8081 "$@" >> $G/server.log 2>&1 &
+KEEP=(bash ~/ps5lm/src/scripts/console/keep_serving.sh)   # starts the server again when its engine dies
+[ -f "${KEEP[1]}" ] || KEEP=()
+nohup "${KEEP[@]}" python3 ~/ps5lm/src/runtime-glm/tools/glm_server.py --model ~/ps5lm/glm-exl3 --pack-dir $G --bin "$BIN" --shaders ~/ps5lm/build-glm/shaders --port 8081 "$@" >> $G/server.log 2>&1 &
 sleep 2
 # the dash: glm_dash_rs (runtime-glm/tools/dash-rs, ~3 MB RSS) when installed, else glm_dash.py (~25 MB); same flags,
 # same page, same dash.jsonl

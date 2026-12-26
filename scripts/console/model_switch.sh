@@ -22,7 +22,11 @@ if [ "$MODE" != "status" ]; then
   fi
 fi
 
+# starts the server again when its engine dies (stop_all stops it before the server)
+KEEP=/home/steam/ps5lm/src/scripts/console/keep_serving.sh
+
 stop_all() {
+  sudo pkill -f '^(/usr)?(/bin/)?bash [^ ]*keep_serving\.sh ' 2>/dev/null || true
   # Stop ps5lm_server.py first so it sends Q to flash_decode (saves residency & frees hugetlb slab cleanly)
   local qfn_srv
   qfn_srv=$(pgrep -f '^(/usr/bin/)?python3 [^ ]*tools/ps5lm_server\.py' || true)
@@ -103,7 +107,7 @@ case "$MODE" in
     echo "Switching to GLM-5.3-Flash ($PACK, unified Strata dash)..."
     stop_all
     cd /home/steam/ps5lm
-    setsid -f python3 /home/steam/ps5lm/src/runtime-glm/tools/glm_server.py \
+    setsid -f bash "$KEEP" python3 /home/steam/ps5lm/src/runtime-glm/tools/glm_server.py \
       --model /home/steam/ps5lm/glm-exl3 --pack-dir "$G" \
       --bin /home/steam/ps5lm/build-glm/glm_flash_decode \
       --shaders /home/steam/ps5lm/build-glm/shaders --port 8081 \
@@ -128,7 +132,7 @@ case "$MODE" in
     stop_all
     sudo sysctl -w vm.nr_hugepages=0 >/dev/null 2>&1 || true
     mkdir -p /home/steam/ps5lm/qwen4/sessions
-    setsid -f python3 /home/steam/ps5lm/src/runtime-qwen4/tools/qwen4_server.py \
+    setsid -f bash "$KEEP" python3 /home/steam/ps5lm/src/runtime-qwen4/tools/qwen4_server.py \
       --model "$MODEL" --pack-dir "$MODEL" --pack "$PACK" --max-ctx 0 \
       --bin "$BIN" --shaders /home/steam/ps5lm/build-qwen4/shaders --port 8081 \
       --engine-args "--mode resident --mtp --mtp-k 3 --mtp-gate -1 --kv-bits 4 --kv-store /home/steam/ps5lm/qwen4/sessions --kv-store-gb 16 --vision auto" \
@@ -151,7 +155,7 @@ case "$MODE" in
     stop_all
     sudo sysctl -w vm.nr_hugepages=0 >/dev/null 2>&1 || true
     mkdir -p /home/steam/ps5lm/qwen4/sessions
-    setsid -f python3 /home/steam/ps5lm/src/runtime-qwen4/tools/qwen4_server.py \
+    setsid -f bash "$KEEP" python3 /home/steam/ps5lm/src/runtime-qwen4/tools/qwen4_server.py \
       --model "$MODEL" --pack-dir "$MODEL" --pack "$PACK" --max-ctx 0 \
       --bin "$BIN" --shaders /home/steam/ps5lm/build-qwen4/shaders --port 8081 \
       --engine-args "--mode hybrid --kv-reserve-mb 550 --mtp --mtp-k 3 --mtp-gate -1 --kv-bits 4 --kv-store /home/steam/ps5lm/qwen4/sessions --kv-store-gb 16 --vision auto" \
@@ -170,7 +174,7 @@ case "$MODE" in
     echo "Switching to Qwen3.8-Flash-Next 125B (EXL3 3.18bpw, S35 config, unified Strata dash)..."
     stop_all
     mkdir -p /home/steam/ps5lm/sessions
-    setsid -f python3 /home/steam/ps5lm/src/runtime/tools/ps5lm_server.py \
+    setsid -f bash "$KEEP" python3 /home/steam/ps5lm/src/runtime/tools/ps5lm_server.py \
       --model "$MODEL" --bin "$BIN" --shaders /home/steam/ps5lm/build14/shaders \
       --bits 3 --port 8081 --residency "$MODEL/residency_q3.txt" \
       --spec 3 --pld 4 --max-ctx 262144 --kv k4v4 --kv-base 8192 \

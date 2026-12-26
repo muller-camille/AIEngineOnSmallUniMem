@@ -53,7 +53,11 @@ class Template:
     def __init__(self, src): self.glm = src.strip() == "glm"
     def render(self, messages, tools=None, add_generation_prompt=True, **kw):
         out = []
+        if any(m["role"] == "system" for m in messages[1:]) and not self.glm:
+            raise ValueError("System message must be at the beginning.")
         for m in messages:
+            if m["role"] == "alien":
+                raise ValueError("Unexpected message role.")
             c = m.get("content") or ""
             c = c if isinstance(c, str) else "".join(p.get("text", "") for p in c)
             for tc in m.get("tool_calls") or []:
@@ -102,7 +106,7 @@ mod.main()
 '''
 
 # The prompt says what to do: "SAY:text@@" = generate text; WORDS = the two long tokens; SLOW = a token every 20 ms until
-# cancelled (100 at most); DIE = two tokens, then exit. Like the C++ engines it dies on a number it cannot parse.
+# cancelled (100 at most); DIE = two tokens, then exit; FAIL = two tokens, then the request fails. Like the C++ engines it dies on a number it cannot parse.
 ENGINE = r'''
 import json, os, queue, sys, threading, time
 D = os.environ["FAKE_DIR"]
@@ -126,6 +130,7 @@ def parse(line):
     if "SLOW" in text: toks = [97] * 100
     elif "WORDS" in text: toks = [1000, 1001, eos]
     elif "DIE" in text: toks = [97, 97, None]
+    elif "FAIL" in text: toks = [97, 97, "fail"]
     else: toks = list(text.split("SAY:")[-1].split("@@")[0].encode()) + [eos]
     return ids, text, toks
 def done(ids, n, why): return f"prompt={len(ids)} reused=0 gen={n} gen_s=0.1 prefill_s=0.1 reason={why}"
@@ -146,6 +151,7 @@ while True:
         n, why = 0, "stop"
         for t in toks:
             if t is None: os._exit(1)
+            if t == "fail": why = "error msg=context_full"; break
             out(f"T {t}"); n += 1
             if "SLOW" in text:
                 time.sleep(0.02); why = "length"
@@ -165,6 +171,9 @@ while True:
         for s, sl in list(slots.items()):
             t = sl[1][sl[2]]
             if t is None: os._exit(1)
+            if t == "fail":   # the slots share one pool: every request in it fails
+                for k, x in slots.items(): out(f"BD {k} " + done(x[0], x[2], "error msg=context_full"))
+                slots.clear(); break
             out(f"BT {s} {t}"); sl[2] += 1
             if sl[2] == len(sl[1]):
                 out(f"BD {s} " + done(sl[0], sl[2], "stop")); del slots[s]
@@ -324,6 +333,15 @@ class ServerTests:
         self.assertLess(d[0]["n"], 60)
         self.assert_alive()
 
+    def test_client_that_only_finished_sending_gets_its_answer(self):
+        s = socket.create_connection(("127.0.0.1", self.port), 8)
+        s.sendall(self.raw_request({"prompt": "SLOW"}))
+        s.shutdown(socket.SHUT_WR)
+        with s.makefile("rb") as f:
+            got = f.read()
+        s.close()
+        self.assertEqual((got.count(b"HTTP/1.1 100 Continue\r\n\r\n"), got.count(b"HTTP/1.1 200"), got.count(b"a" * 100)), (1, 1, 1), got)
+
     def test_pipelined_requests_are_both_answered(self):   # looking for a closed client must not eat the next request
         s = socket.create_connection(("127.0.0.1", self.port), 8)
         s.sendall(self.raw_request({"prompt": "SAY:first@@"}))
@@ -397,6 +415,15 @@ class ServerTests:
         self.assertEqual((h.status, h.json["status"]), (503, "error"))
         self.assertEqual(self.p.wait(8), 1)
 
+    def test_failed_request_is_an_error_and_the_engine_lives(self):
+        r = self.complete("FAIL")
+        self.assertEqual(r.status, 500, r.raw)
+        self.assertIn("context full", r.raw)
+        r = self.complete("FAIL", stream=True)
+        self.assertIn("context full", r.raw)
+        self.assert_alive()
+        self.assertEqual(len(self.log("start")), 1)
+
     def test_idle_engine_death_shows_in_health(self):
         self.assertEqual(self.req("GET", "/health").status, 200)
         os.kill(self.log("start")[0]["pid"], signal.SIGKILL)
@@ -456,6 +483,20 @@ class TestQwen4(ServerTests, unittest.TestCase):
         slow.close()
         self.assertTrue(self.wait(lambda: not self.vis(), 8), self.vis())
 
+    def test_template_error_is_400_and_never_drops_the_tools(self):
+        r = self.chat([{"role": "alien", "content": "SAY:r</think>ok@@"}])
+        self.assertEqual(r.status, 400, r.raw)
+        self.assertIn("Unexpected message role.", r.raw)
+        self.assertEqual(self.log("G"), [])
+        # the note of tool_choice is a late system message: the template refuses it there, the request must still work
+        tools = [{"type": "function", "function": {"name": "write", "parameters": {"properties": {"a": {"type": "string"}}}}}]
+        first = {"role": "assistant", "content": None, "tool_calls": [{"type": "function", "function": {"name": "write", "arguments": "{}"}}]}
+        u = {"role": "user", "content": "SAY:r</think>" + xml_call(a="x") + "@@"}
+        r = self.req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}, first, u], "tools": tools, "tool_choice": "required"})
+        self.assertEqual(r.status, 200, r.raw)
+        self.assertEqual(r.json["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "write")
+        self.assertIn("[CALL write {}]", self.log("G")[-1]["text"])
+
     def test_nullable_string_arguments(self):
         tools = [{"type": "function", "function": {"name": "write", "parameters": {"properties": {
             "a": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "b": {"type": ["string", "null"]}}}}}]
@@ -475,6 +516,58 @@ class TestQwen4Batch(TestQwen4):
         for t in ts:
             t.join(10)
         self.assertEqual(res, {i: f"answer {i} " + "x" * 50 for i in range(6)})
+
+
+class TestKeepServing(unittest.TestCase):
+    """scripts/console/keep_serving.sh: what is started again and what is not."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="ps5lm_keep_")
+        self.addCleanup(shutil.rmtree, self.d, True)
+        with open(self.d + "/sudo", "w") as f:   # must not touch this machine
+            f.write("#!/bin/sh\nexit 1\n")
+        os.chmod(self.d + "/sudo", 0o755)
+
+    def start(self, cmd, delay="0"):
+        env = dict(os.environ, KEEP_SERVING_DELAY=delay, PATH=self.d + ":" + os.environ["PATH"])
+        p = subprocess.Popen(["bash", os.path.join(ROOT, "scripts/console/keep_serving.sh"), "bash", "-c", f"echo x >> {self.d}/n; {cmd}"],
+                             env=env, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        return p
+
+    def starts(self):
+        try:
+            with open(self.d + "/n") as f:
+                return len(f.readlines())
+        except OSError:
+            return 0
+
+    def test_failures_are_retried_three_times(self):
+        p = self.start("exit 1")
+        self.assertEqual((p.wait(20), self.starts()), (1, 3))
+
+    def test_recovers(self):
+        p = self.start(f"[ -e {self.d}/up ] && exit 0; touch {self.d}/up; kill -KILL $$")
+        self.assertEqual((p.wait(20), self.starts()), (0, 2))
+
+    def test_intended_ends_are_final(self):
+        for cmd, rc in (("exit 0", 0), ("exit 2", 2), ("kill -TERM $$", 143)):
+            n = self.starts()
+            self.assertEqual((self.start(cmd).wait(20), self.starts()), (rc, n + 1), cmd)
+
+    def test_stopped_while_it_waits(self):   # what model_switch.sh does first
+        p = self.start("exit 1", "2")
+        for _ in range(100):
+            if self.starts():
+                break
+            time.sleep(0.05)
+        time.sleep(0.3)
+        p.terminate()
+        self.assertEqual(p.wait(5), -signal.SIGTERM)
+        time.sleep(2.2)
+        self.assertEqual(self.starts(), 1)
 
 
 class TestDashEffort(unittest.TestCase):
