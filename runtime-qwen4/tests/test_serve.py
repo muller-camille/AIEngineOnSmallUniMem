@@ -4,6 +4,7 @@
 Every token the empty model makes is 0, so every draft is accepted. usage: test_serve.py <build dir> [scenario ...]. Exit 77 = skipped."""
 import os
 import re
+import resource
 import shutil
 import struct
 import subprocess
@@ -23,6 +24,7 @@ class Engine:
         self.p = subprocess.Popen([BUILD + "/qwen4_flash_decode", "--serve", "--dir", d, "--prefix", "t", "--shaders", d + "/spv",
                                    "--max-ctx", "32768", "--kv-bits", "4", "--mtp", "--mtp-k", "3", "--mtp-gate", "0", "--kv-store", self.store, *extra],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                  restore_signals=False,  # SIGXFSZ stays ignored: a write past RLIMIT_FSIZE is an error, not the end
                                   env={**os.environ, "QWEN4_RES_CTX_CAP": "8192"})
         Engine.last = self.p
         assert self.line().startswith("READY")
@@ -126,7 +128,50 @@ def full_store(d):
     e.quit()
 
 
-SCENARIOS = (prompts, draft_rows, damaged_session, shared_prefix, full_store)
+def failed_request(d):  # an error while a request runs fails that request, not the engine
+    e = Engine(d)
+    ids = seq(7, 12000)  # past the 8192 positions in memory: the oldest blocks are on the drive
+    ids += e.ask(ids)[0][:1]
+    e.sessions()
+    os.truncate(os.path.join(e.store, "spill.bin"), 0)
+    e.send("G n=2 t=0 stop= ids=" + ",".join(map(str, ids + seq(5, 3000))))
+    while (s := e.line())[0] in "PT":
+        pass
+    assert s.startswith("D ") and " reason=error msg=" in s, s
+    out, n, _ = e.ask(ids + seq(5, 3000))
+    assert (len(out), n) == (2, 15001)
+    # agents share the pool: all of them fail together, and their slots are free again
+    ids = seq(3, 6000)
+
+    def command(s):
+        e.send(s)
+        r = []
+        while not r or not r[-1].startswith("BK"):
+            r.append(e.line())
+        return r
+
+    for s, n in ((0, 1), (1, 50)):
+        r = command(f"B+ slot={s} n={n} t=0 stop= ids=" + ",".join(map(str, ids)))
+        while any(x.startswith("BP") for x in r):
+            r = command("BS")
+    assert r[-1] == "BK 1", r  # slot 0 is done, slot 1 generates
+    resource.prlimit(e.p.pid, resource.RLIMIT_FSIZE, (0, resource.RLIM_INFINITY))  # like a full drive
+    r = command("B+ slot=0 n=2 t=0 stop= ids=" + ",".join(map(str, ids + seq(5, 1000))))  # goes on from what slot 0 holds
+    assert sorted(x.split()[:2] for x in r if " reason=error msg=" in x) == [["BD", "0"], ["BD", "1"]] and r[-1] == "BK 0", r
+    resource.prlimit(e.p.pid, resource.RLIMIT_FSIZE, (resource.RLIM_INFINITY, resource.RLIM_INFINITY))
+    r = command("B+ slot=1 n=2 t=0 stop= ids=1,2,3") + command("BS")
+    assert sum(x.startswith("BT 1 ") for x in r) == 2 and any(x.startswith("BD 1 ") and "reason=length" in x for x in r), r
+    # three in a row: the engine gives up, for keep_serving.sh to start a new one
+    resource.prlimit(e.p.pid, resource.RLIMIT_FSIZE, (0, resource.RLIM_INFINITY))
+    for _ in range(3):
+        e.send("G n=2 t=0 stop= ids=" + ",".join(map(str, seq(7, 9000))))
+        while (s := e.line())[0] in "PT":
+            pass
+        assert " reason=error msg=" in s, s
+    assert e.p.wait(60) != 0
+
+
+SCENARIOS = (prompts, draft_rows, damaged_session, shared_prefix, full_store, failed_request)
 
 
 def main():

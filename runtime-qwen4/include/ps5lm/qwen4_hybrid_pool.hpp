@@ -106,6 +106,14 @@ public:
 
     void tick() { if (cache) cache->tick(); }
 
+    // after an exception in resolve_*: its pins and the slots whose read did not arrive
+    void abort() {
+        for (ps5lm::SlotId s = 0; s < n_slots; ++s) {
+            while (cache->pins(s)) cache->unpin(s);
+            if (cache->state(s) == ps5lm::SlotState::InFlight) cache->invalidate(s);
+        }
+    }
+
     uint64_t slot_gpu(ps5lm::SlotId s) const {
         return pool_buf.addr + uint64_t(s) * uint64_t(slot_stride);
     }
@@ -115,6 +123,7 @@ public:
 
     void submit_reads(uint32_t layer, const std::vector<std::pair<uint32_t, ps5lm::SlotId>>& misses) {
         if (misses.empty()) return;
+        if (!ring_ok) throw std::runtime_error("hybrid pool: no io_uring");
         const uint32_t lsz = file_slot[layer];
         const uint64_t lbg = file_base[layer];
         std::vector<std::pair<uint32_t, ps5lm::SlotId>> nvme_misses;
@@ -144,15 +153,25 @@ public:
                 io_uring_prep_read(sqe, fd, bounce_buf + k * size_t(slot_stride), lsz, off_t(lbg + uint64_t(e) * uint64_t(lsz)));
                 io_uring_sqe_set_data64(sqe, (uint64_t(k) << 40) | (uint64_t(e & 255u) << 32) | uint64_t(s));
             }
-            int rc = io_uring_submit(&ring);
-            if (rc < 0) throw std::runtime_error("hybrid pool: io_uring_submit failed");
-            for (size_t k = 0; k < batch; ++k) {
+            size_t sent = 0;
+            int serr = 0, rerr = 0;
+            bool failed = false;
+            for (int tries = 0; sent < batch; ++tries) {
+                const int rc = io_uring_submit(&ring);
+                if (rc > 0) sent += size_t(rc);
+                else if ((rc != -EINTR && rc != -EAGAIN) || tries > 1000) { serr = rc; break; }
+            }
+            // every read that was sent is waited for, also after an error: they write into bounce_buf
+            for (size_t k = 0; k < sent; ++k) {
                 struct io_uring_cqe* cqe = nullptr;
-                if (io_uring_wait_cqe(&ring, &cqe) != 0) throw std::runtime_error("hybrid pool: io_uring_wait_cqe failed");
+                int rc;
+                while ((rc = io_uring_wait_cqe(&ring, &cqe)) == -EINTR) {}
+                if (rc != 0) throw std::runtime_error("hybrid pool: io_uring_wait_cqe failed");
                 if (cqe->res < int(lsz)) {
-                    int err = cqe->res;
+                    failed = true;
+                    rerr = cqe->res;
                     io_uring_cqe_seen(&ring, cqe);
-                    throw std::runtime_error("hybrid pool: short read rc=" + std::to_string(err));
+                    continue;
                 }
                 uint64_t tag = io_uring_cqe_get_data64(cqe);
                 size_t bk = size_t(tag >> 40);
@@ -174,6 +193,12 @@ public:
                 cache->mark_ready(s);
                 io_uring_cqe_seen(&ring, cqe);
             }
+            if (sent < batch) {  // the rest is still queued in the ring: start with an empty one
+                io_uring_queue_exit(&ring);
+                ring_ok = io_uring_queue_init(256, &ring, 0) == 0;
+                throw std::runtime_error("hybrid pool: io_uring_submit failed (" + std::to_string(serr) + ")");
+            }
+            if (failed) throw std::runtime_error("hybrid pool: short read rc=" + std::to_string(rerr));
             i += batch;
         }
     }
