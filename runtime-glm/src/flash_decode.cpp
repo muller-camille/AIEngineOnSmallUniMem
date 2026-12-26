@@ -674,7 +674,7 @@ struct Request {
     SampleParams sp;
     std::vector<int64_t> ids, stop, snap;
 };
-static bool parse_request(const std::string& line, Request& r) {
+static bool parse_request(const std::string& line, Request& r) try {
     std::istringstream is(line.substr(1));
     std::string kv;
     while (is >> kv) {
@@ -695,6 +695,8 @@ static bool parse_request(const std::string& line, Request& r) {
         else if (k == "snap") r.snap = parse_ids(v);
     }
     return !r.ids.empty();
+} catch (const std::exception&) {  // a value that is no number, or out of range
+    return false;
 }
 
 static int run_server(FlashEngine& e, const std::string& residency, uint32_t spec_k, SessionStore& store) {

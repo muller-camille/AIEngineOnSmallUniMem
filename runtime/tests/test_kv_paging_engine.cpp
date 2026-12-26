@@ -28,6 +28,7 @@ struct KvPagingTest {
         o.kvq = 2;
         o.kv16 = 0;
         o.kv_page = 12288;
+        o.persist = true;
         o.kv_page_min = 50000;
         return o;
     }
@@ -78,7 +79,6 @@ struct KvPagingTest {
         e.slot_bytes_ = cfg.slot_bytes;
         e.ek_init_pool();
         CHECK(e.ek_grow_ok_);
-        e.stage_ = e.ctx_.create(FlashEngine::kSeg);
         e.cb_reset_ = e.ctx_.cmd();
         vk::Ctx::begin(e.cb_reset_, false);
         vk::Ctx::end(e.cb_reset_);
@@ -87,8 +87,14 @@ struct KvPagingTest {
         std::memset(e.ctlp_, 0, FlashEngine::kCtlBytes);
         e.act_stride_ = 16384;
         sel = e.ctx_.create(4 * e.act_stride_);
-        CHECK(e.persist_ok());
+        // the constructor's order: kvp_init() before record() makes stage_
+        CHECK(e.persist_fits() && !e.persist_ok());
+        const char* no = e.kvp_refusal();
+        if (no) std::fprintf(stderr, "refused: %s\n", no);
+        CHECK(!no);
         e.kvp_init();  // stops at the missing uncached memory on lavapipe
+        e.stage_ = e.ctx_.create(FlashEngine::kSeg);
+        CHECK(e.persist_ok());
         if (!e.kvp_cfg_) e.kvp_setup(e.ctx_.create(e.kvp_box_bytes()));
         e.fence_ = e.fence_ ? e.fence_ : e.ctx_.fence();
         e.tok_cb_[0] = e.cb_reset_;  // "one command buffer per token is available"

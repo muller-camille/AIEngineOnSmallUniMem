@@ -128,7 +128,7 @@ int main(int argc, char** argv) {
     int n = 0;
     for (; n < gen; ++n) {
         out += (n ? "," : "") + std::to_string(nxt);
-        if (int64_t(nxt) == eos) { ++n; break; }
+        if (int64_t(nxt) == eos || pos >= o.max_ctx) { ++n; break; }
         nxt = eng.step(nxt, pos++);
     }
     auto t2 = C::now();

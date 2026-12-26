@@ -162,6 +162,7 @@ public:
 
     // one decode step at position p for token tok; returns argmax and (optionally) the f32 logits
     uint32_t step(int64_t tok, uint32_t p, std::vector<float>* logits = nullptr) {
+        if (p >= o_.max_ctx) throw std::runtime_error("step: context beyond --max-ctx");
         // embedding row -> 4 hc copies
         {
             const TRef& er = ne_.at("embed.weight");

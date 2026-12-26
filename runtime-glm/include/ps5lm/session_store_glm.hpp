@@ -214,10 +214,12 @@ public:
             s.last_use = ++clock_;
             write_meta(s);
             s.bytes = disk_bytes(s);
-            make_room(0);
+            const std::string dir = s.dir;
+            const size_t n_ck = s.ck.size();
+            make_room(0);   // may erase older sessions: s is no longer valid
             const double t = secs(t0, Clock::now());
-            std::fprintf(stderr, "session store: saved %s at %u tokens (%.0f MB written, %zu resume points) in %.3f s\n", s.dir.c_str(), pos,
-                         double(wrote) / 1e6, s.ck.size(), t);
+            std::fprintf(stderr, "session store: saved %s at %u tokens (%.0f MB written, %zu resume points) in %.3f s\n", dir.c_str(), pos,
+                         double(wrote) / 1e6, n_ck, t);
             return t;
         } catch (const std::exception& ex) {  // a full or failing drive must never take the server down
             std::fprintf(stderr, "session store: save failed (%s); the conversation stays in memory only\n", ex.what());

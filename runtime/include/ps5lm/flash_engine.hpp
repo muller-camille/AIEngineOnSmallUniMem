@@ -475,6 +475,7 @@ public:
         idx_on_ = o_.indexer && o_.max_ctx > 2051;
         if (o_.pack_name.empty()) o_.pack_name = o_.bits == 2 ? "experts_q2.pack" : o_.bits == 3 ? "experts_exl3.pack" : "experts_q4.pack";
         if (o_.mtp && (o_.bits != 3 || NL_ != L)) throw std::runtime_error("--mtp needs --bits 3 and all 48 layers");
+        o_.kv_base = (o_.kv_base + kKvGran - 1) / kKvGran * kKvGran;  // sessions are saved in units of kKvGran rows
         if (o_.spec_k && !o_.mtp) o_.mtp = true;  // speculative decoding drafts with the MTP head
         if (1 + o_.spec_k > kMaxTB) throw std::runtime_error("spec_k too large");
         if (o_.bits == 3) load_exl3_geometry();
@@ -585,7 +586,8 @@ public:
     // block one run per cache (allocation order), so rows append in place and every transfer is 4 KiB aligned
     // (kKvGran positions of any cache are a multiple of 4096 bytes). All of them run with the GPU idle.
     static constexpr uint32_t kKvGran = 256, kKvBlock = 4096;
-    bool persist_ok() const { return stage_.buf && !kvb_.empty() && o_.max_ctx % kKvGran == 0 && rstate_bytes_ % 4096 == 0; }
+    bool persist_ok() const { return stage_.buf && persist_fits(); }
+    bool persist_fits() const { return !kvb_.empty() && o_.max_ctx % kKvGran == 0 && rstate_bytes_ % 4096 == 0; }
     size_t kv_caches() const { return kvb_.size(); }
     uint64_t kv_per_pos(size_t i) const { return kvb_[i].per_pos; }
     uint64_t kv_row_bytes() const { uint64_t t = 0; for (auto& k : kvb_) t += k.per_pos; return t; }
@@ -3211,13 +3213,17 @@ private:
         stats_.kvp_bytes += kvp_host_->reader().bytes - b0;
         stats_.t_kvp += secs(t, Clock::now());
     }
+    const char* kvp_refusal() const {  // null = the options allow paging. Runs before record(): stage_, and so persist_ok(), comes later
+        return ek_.empty() || ek_.size() != kvb_.size() ? "needs --kv-base" : !idx_on_ ? "needs the indexer" : !o_.onecb ? "needs one command buffer per token"
+               : !(o_.persist || !snaps_.empty()) ? "needs --kv-store or snapshots"
+               : !persist_fits() ? "needs a context length the session store accepts"
+               : o_.kv_page < std::max(o_.kv_base, PagerHost::kMinSlots * 4) || o_.kv_page > PagerHost::kMaxSlots * 4 ? "--kv-page out of range (12288-65536, >= --kv-base)"
+               : nullptr;
+    }
     void kvp_init() {  // before record(): tables, mailbox, pipelines
         if (!o_.kv_page) return;
         o_.kv_page = o_.kv_page / 1024 * 1024;
-        const char* no = ek_.empty() || ek_.size() != kvb_.size() ? "needs --kv-base" : !idx_on_ ? "needs the indexer" : !o_.onecb ? "needs one command buffer per token"
-                         : !persist_ok() ? "needs a context length the session store accepts"
-                         : o_.kv_page < std::max(o_.kv_base, PagerHost::kMinSlots * 4) || o_.kv_page > PagerHost::kMaxSlots * 4 ? "--kv-page out of range (12288-65536, >= --kv-base)"
-                         : nullptr;
+        const char* no = kvp_refusal();
         if (no) { std::fprintf(stderr, "KV paging: off (%s)\n", no); return; }
         if (!ctx_.has_coherent) { std::fprintf(stderr, "KV paging: off (needs GPU-uncached memory)\n"); return; }
         kvp_setup(ctx_.create_uncached(kvp_box_bytes()));
@@ -5102,8 +5108,9 @@ private:
                 VkBuffer sb = d_.buf_of(aEf_, so), db = d_.buf_of(A_.H, doff);
                 VkBufferCopy rg[HC];
                 for (uint32_t c = 0; c < HC; ++c) rg[c] = {so, doff + uint64_t(c) * HID * 4, HID * 4};
+                xbar(cb);
                 vkCmdCopyBuffer(cb, sb, db, HC, rg);
-                BAR(cb, __LINE__);
+                xbar(cb);
                 for (uint32_t c = 0; c < HC; ++c) MV(cb, mtp_fch_, A_.N + uint64_t(c) * HID * 4, A_.H + uint64_t(c) * HID * 4, HID, HID, 1, 1.f, false);
                 BAR(cb, __LINE__);
             };

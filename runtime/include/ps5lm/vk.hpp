@@ -248,7 +248,7 @@ struct Ctx {
         vkGetBufferMemoryRequirements(dev, b.buf, &mr);
         VkMemoryPropertyFlags need = host_visible ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
                                                   : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-        b.mem_type = pick_type(mr.memoryTypeBits, need, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | want_extra, avoid);
+        b.mem_type = pick_type(mr.memoryTypeBits, need, (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | want_extra) & ~avoid, avoid);  // else wanting VRAM (+4) beats avoiding it (-2)
         VkMemoryAllocateFlagsInfo fi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
         fi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
