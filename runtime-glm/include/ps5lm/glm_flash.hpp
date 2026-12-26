@@ -14,6 +14,7 @@
 #pragma once
 
 #include "ps5lm/ds_engine.hpp"   // STFile / TRef, bf16f / f16f, the GLM push-constant structs (PcLin, PcMv, PcOps, ...)
+#include "ps5lm/ek_compact.hpp"
 #include "ps5lm/expert_streamer.hpp"
 #include "ps5lm/platform.hpp"
 #include "ps5lm/quant.hpp"
@@ -110,6 +111,10 @@ struct alignas(8) PcGate { uint64_t flag, err, src0, dst0, src1, dst1, src2, dst
 struct alignas(8) PcTopkG { uint64_t logits, mail; uint32_t n_exp, k, seq, pad; uint64_t bias; };
 struct alignas(8) PcTopk2G { uint64_t logits, mail; uint32_t n_exp, k, seq, pad; uint64_t logits2, mail2; uint32_t seq2, pad2; uint64_t bias, bias2; };
 struct Lin { uint64_t suh = 0, svh = 0, tab = 0; uint32_t k = 0, n = 0, K = 0, ks = 1; };   // EXL3 linear (ks = K slices)
+
+// The request cannot be served, the engine is fine: thrown only while no GPU work is pending. After reset() and
+// adopt({}, {}) the next request runs normally. Every other exception ends the process (the server starts a new one).
+struct RequestError : std::runtime_error { using std::runtime_error::runtime_error; };
 
 struct EngineOptions {
     std::string dir = ".", shaders = "shaders", pack = "glm205";
@@ -655,11 +660,12 @@ public:
     }
     uint32_t feed(int64_t tok, bool want_out) {
         carry_release();
+        ek_settle();
         st_->tier_admit_enable(pos() >= o_.tier_min_ctx);  // S31
         ek_ensure(uint64_t(pos()) + 2);
         st_->cache().tick();
         st_->cache().decode_mode(true);
-        if (pos() >= o_.max_ctx) throw std::runtime_error("context full");
+        if (pos() >= o_.max_ctx) throw RequestError("context full");
         auto t_h0 = Clock::now();
         hist_.push_back(tok);
         embed_rows(&tok, 1, h_host_, 0);
@@ -864,7 +870,7 @@ public:
     uint32_t prefill_chunk(const int64_t* tok, uint32_t T) {
         if (T == 0 || T > o_.prefill_chunk) throw std::runtime_error("prefill: chunk size");
         const uint32_t p0 = pos();
-        if (p0 + T > o_.max_ctx) throw std::runtime_error("context full");
+        if (p0 + T > o_.max_ctx) throw RequestError("context full");
         st_->tier_admit_enable(false);   // (the arena pages stay bound across consecutive chunks; feed() releases them)  // S31: no pool -> tier copies during a prefill
         ek_ensure(uint64_t(p0) + T + 2);
         st_->cache().decode_mode(false);
@@ -1597,7 +1603,7 @@ private:
         const uint64_t need = batch_layout(T, 0);
         batch_layout(T, arena_);
         if ((need + ek_page_ - 1) / ek_page_ <= cek_.pages) return;
-        if (!ek_grow_ok_) throw std::runtime_error("prefill rows cannot grow (memory type): use --chunk <= " + std::to_string(kBatchBase));
+        if (!ek_grow_ok_) throw RequestError("prefill rows cannot grow (memory type): use --chunk <= " + std::to_string(kBatchBase));
         for (SlotId q : pinned_) st_->cache().unpin(q);
         pinned_.clear();
         const auto t0 = Clock::now();
@@ -1742,9 +1748,9 @@ private:
                     return;
                 }
             }
-            throw std::runtime_error("image token " + std::to_string(tok) + " has no encoded image (V command missing)");
+            throw RequestError("image token " + std::to_string(tok) + " has no encoded image (V command missing)");
         }
-        if (tok < 0 || tok >= int64_t(VOCAB)) throw std::runtime_error("token id out of range: " + std::to_string(tok));
+        if (tok < 0 || tok >= int64_t(VOCAB)) throw RequestError("token id out of range: " + std::to_string(tok));
         const TRef& er = ne_.at(std::string(PFX) + "embed_tokens.weight");
         if (::pread(ne_.fd, dst, HID * 2, off_t(er.off + uint64_t(tok) * HID * 2)) != ssize_t(HID * 2)) throw std::runtime_error("embed");
     }
@@ -1942,7 +1948,7 @@ public:
     // Back positions [0, pos_end) (+ headroom, 4096-position steps)
     void ek_ensure(uint64_t pos_end) {
         if (ek_.empty() || pos_end <= ek_commit_) return;
-        if (!ek_grow_ok_) throw std::runtime_error("context full (elastic KV cannot grow: memory type)");
+        if (!ek_grow_ok_) throw RequestError("context full (elastic KV cannot grow: memory type)");
         const uint64_t target = std::min<uint64_t>(o_.max_ctx, (pos_end + 1024 + 4095) / 4096 * 4096);
         uint64_t need = 0;
         for (auto& e : ek_) need += (target * e.per_pos + ek_page_ - 1) / ek_page_ - e.pages;
@@ -1951,7 +1957,7 @@ public:
         auto t0 = Clock::now();
         const uint64_t r0 = ek_retired_;
         while (ek_free_.size() < need)
-            if (!ek_retire_one()) throw std::runtime_error("context full (elastic KV: no more slots to retire)");
+            if (!ek_retire_one()) throw RequestError("context full (elastic KV: no more slots to retire)");
         std::vector<std::vector<VkSparseMemoryBind>> mbs(ek_.size());
         std::vector<VkSparseBufferMemoryBindInfo> bi;
         for (size_t i = 0; i < ek_.size(); ++i) {
@@ -1977,7 +1983,7 @@ public:
     void ek_shrink(uint64_t pos_keep) {
         if (ek_.empty()) return;
         const uint64_t target = std::max<uint64_t>(o_.kv_base, std::min<uint64_t>(o_.max_ctx, (pos_keep + 1024 + 4095) / 4096 * 4096));
-        if (target >= ek_commit_) return;
+        if (target >= ek_commit_) return ek_return_all();  // also what a failed growth had retired
         std::vector<std::vector<VkSparseMemoryBind>> mbs(ek_.size());
         std::vector<VkSparseBufferMemoryBindInfo> bi;
         for (size_t i = 0; i < ek_.size(); ++i) {
@@ -1993,6 +1999,7 @@ public:
             if (!mbs[i].empty()) bi.push_back({e.b.buf, uint32_t(mbs[i].size()), mbs[i].data()});
         }
         ctx_.bind_sparse(bi);
+        ek_loose_ = true;
         ek_commit_ = uint32_t(target);
         if (kv_hist_.size() > target) kv_hist_.resize(target);  // snapshots past the kept range are invalid now
         if (target == o_.kv_base) ek_return_all();
@@ -2011,13 +2018,91 @@ public:
         n_slots_live_ = n_slots_;
         std::fprintf(stderr, "elastic KV: back to %u positions, every slot returned to the pool\n", o_.kv_base);
     }
+    void ek_bind(const std::vector<std::vector<VkSparseMemoryBind>>& mbs) {
+        std::vector<VkSparseBufferMemoryBindInfo> bi;
+        for (size_t i = 0; i < mbs.size(); ++i) if (!mbs[i].empty()) bi.push_back({ek_[i].b.buf, uint32_t(mbs[i].size()), mbs[i].data()});
+        ctx_.bind_sparse(bi);
+    }
+    // Copy the pages still in use out of the expert slots retired last, so that as many slots as possible return to the
+    // pool (ek_return_all only does it when the whole context is gone). GPU idle, carries released. Returns pages moved.
+    size_t ek_compact() {
+        auto& cc = st_->cache();
+        std::vector<CompactClass> cls;
+        for (uint32_t c = 0; c < cc.n_classes() && c < 2; ++c) cls.push_back({cc.class_begin(int(c)), cc.class_end(int(c)), ek_rb_[c]});
+        const auto glob = [&](const std::pair<VkDeviceMemory, uint64_t>& x) {
+            for (size_t c = 0; c < sch_.size(); ++c) if (sch_[c].mem == x.first) return ex_chunk_start_[c] + x.second;
+            throw std::logic_error("elastic KV: unknown page");
+        };
+        struct Ref { size_t e, k; };
+        std::vector<Ref> ref;
+        std::vector<uint64_t> live, fre;
+        for (size_t i = 0; i < ek_.size(); ++i)
+            for (size_t k = 0; k < ek_[i].ext.size(); ++k)
+                if (ek_[i].ext[k].first) { ref.push_back({i, k}); live.push_back(glob(ek_[i].ext[k])); }
+        for (auto& x : ek_free_) fre.push_back(glob(x));
+        const CompactPlan p = plan_compact(cls, ex_off_, live, fre);
+        if (!p.moves.empty()) {
+            std::vector<std::vector<VkBufferCopy>> rg(sch_.size() * sch_.size());
+            std::vector<std::vector<VkSparseMemoryBind>> mbs(ek_.size());
+            for (auto [a, b] : p.moves) {
+                const uint32_t s = ek_chunk_of(live[a]), d = ek_chunk_of(fre[b]);
+                rg[s * sch_.size() + d].push_back({live[a] - ex_chunk_start_[s], fre[b] - ex_chunk_start_[d], ek_page_});
+                auto& e = ek_[ref[a].e];
+                const uint64_t pg = e.pages - e.ext.size() + ref[a].k;
+                e.ext[ref[a].k] = ek_free_[b];
+                mbs[ref[a].e].push_back({pg * ek_page_, std::min<uint64_t>(ek_page_, e.b.size - pg * ek_page_), ek_free_[b].first, ek_free_[b].second, 0});
+            }
+            VkCommandBuffer cb = ctx_.cmd();
+            vk::Ctx::begin(cb);
+            xbar(cb);
+            for (size_t i = 0; i < rg.size(); ++i)
+                if (!rg[i].empty()) vkCmdCopyBuffer(cb, sch_[i / sch_.size()].buf, sch_[i % sch_.size()].buf, uint32_t(rg[i].size()), rg[i].data());
+            xbar(cb);
+            vk::Ctx::end(cb);
+            ctx_.run(cb);
+            vkFreeCommandBuffers(ctx_.dev, ctx_.pool, 1, &cb);
+            ek_bind(mbs);
+        }
+        std::vector<std::pair<VkDeviceMemory, uint64_t>> keep;
+        for (uint32_t i : p.keep_free) keep.push_back(ek_free_[i]);
+        ek_free_ = std::move(keep);
+        ek_init_pool_offsets();
+        for (size_t c = 0; c < cls.size(); ++c) {
+            for (SlotId s = cls[c].rb; s < p.rb[c]; ++s) { cc.unretire(s); --ek_retired_; }
+            ek_rb_[c] = p.rb[c];
+            if (p.rb[c] < cls[c].end) {  // ek_harvest goes on below the lowest page taken so far
+                uint64_t lo = ek_hlo_[c];
+                const auto low = [&](const std::pair<VkDeviceMemory, uint64_t>& x) {
+                    const uint64_t g = glob(x);
+                    if (g >= ex_off_[p.rb[c]] && g < lo) lo = g;
+                };
+                for (auto& x : ek_free_) low(x);
+                for (auto& e : ek_) for (auto& x : e.ext) if (x.first) low(x);
+                ek_hlo_[c] = lo;
+            }
+        }
+        n_slots_live_ = n_slots_ - uint32_t(ek_retired_);
+        return p.moves.size();
+    }
+    // First decoded token after pages came free (a long prefill's rows, a shorter context): their slots go back to the pool.
+    // Not earlier: the next chunk or conversation often takes the same pages again. GPU idle, carries released.
+    void ek_settle() {
+        if (!ek_loose_) return;
+        ek_loose_ = false;
+        if (!ek_retired_ || ek_free_.size() * ek_page_ < 8ull * slot_bytes_) return;
+        auto t0 = Clock::now();
+        const uint64_t r0 = ek_retired_;
+        const size_t moved = ek_compact();
+        std::fprintf(stderr, "elastic KV: %llu expert slots back in the pool (%.0f MiB), %zu pages moved, %.1f ms\n", (unsigned long long)(r0 - ek_retired_),
+                     double(r0 - ek_retired_) * slot_bytes_ / 1048576.0, moved, secs(t0, Clock::now()) * 1e3);
+    }
     // S21 elastic carry: back the residual carry for N tokens (pages from retired expert slots, GPU idle); S22: and the
     // [X | Y] rows of the chunk-wide expert-major MoE
     void carry_grow(uint32_t N) {
         const bool c = cek_.b.buf && (uint64_t(N) * HCH * 4 + ek_page_ - 1) / ek_page_ > cek_.pages;
         const bool x = xek_.b.buf && xm_on() && (uint64_t(N) * XYS + ek_page_ - 1) / ek_page_ > xek_.pages;
         if (!c && !x) return;
-        if (!ek_grow_ok_) throw std::runtime_error("prefill carry cannot grow (memory type): use --prefill-chunk <= 1024");
+        if (!ek_grow_ok_) throw RequestError("prefill carry cannot grow (memory type): use --prefill-chunk <= 1024");
         for (SlotId q : pinned_) st_->cache().unpin(q);
         pinned_.clear();
         auto t0 = Clock::now();
@@ -2032,7 +2117,7 @@ public:
         const uint64_t want = (bytes + ek_page_ - 1) / ek_page_;
         if (want <= e.pages) return;
         while (ek_free_.size() < want - e.pages)
-            if (!ek_retire_one()) throw std::runtime_error("prefill carry: no more expert slots to retire");
+            if (!ek_retire_one()) throw RequestError("prefill carry: no more expert slots to retire");
         std::vector<VkSparseMemoryBind> mb;
         for (uint64_t pg = e.pages; pg < want; ++pg) {
             const auto f = ek_free_.back();
@@ -2045,6 +2130,7 @@ public:
     }
     void ek_release_buf(EkBuf& e, uint64_t base) {
         if (e.ext.empty()) return;
+        ek_loose_ = true;
         std::vector<VkSparseMemoryBind> mb;
         while (e.pages > base) {
             --e.pages;
@@ -3377,9 +3463,10 @@ public:
     // x at position p (= pos()) and the draft d at p + 1 in one pass: lg0 = logits after x, lg1 = after d
     void verify2(int64_t x, int64_t d, uint32_t p, std::vector<float>& lg0, std::vector<float>& lg1) {
         if (p != pos()) throw std::runtime_error("verify2 at position " + std::to_string(p) + ", engine at " + std::to_string(pos()));
-        if (p + 2 > o_.max_ctx) throw std::runtime_error("context full");
+        if (p + 2 > o_.max_ctx) throw RequestError("context full");
         const auto tv0 = Clock::now();
         carry_release();
+        ek_settle();
         st_->tier_admit_enable(pos() >= o_.tier_min_ctx);
         ek_ensure(uint64_t(p) + 4);
         batch_layout(2, arena_);   // the T = 2 layout the verify command buffer was recorded with (deterministic)
@@ -4054,7 +4141,7 @@ private:
     std::vector<std::pair<VkDeviceMemory, uint64_t>> ek_free_;
     uint64_t ek_page_ = 0, ek_base_bytes_ = 0, ek_retired_ = 0, ek_hlo_[2] = {0, 0};
     uint32_t ek_bits_ = ~0u, ek_commit_ = 0, ek_rb_[2] = {0, 0}, n_slots_live_ = 0;
-    bool ek_grow_ok_ = false;
+    bool ek_grow_ok_ = false, ek_loose_ = false;
     EkBuf cek_, xek_;
     uint64_t cek_base_ = 0, xek_base_ = 0;
     static constexpr uint64_t XYS = 2 * HID * 4;

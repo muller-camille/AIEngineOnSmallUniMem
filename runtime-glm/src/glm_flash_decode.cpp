@@ -199,7 +199,7 @@ static int serve_loop(const ps5lm::glmf::EngineOptions& o) {
     uint64_t nreq = 0;
     std::string line;
     using C = std::chrono::steady_clock;
-    while (read_line(line)) {
+    while (read_line(line)) try {
         while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
         if (line.empty() || line == "X") continue;
         if (line == "Q") break;   // server shutdown
@@ -443,6 +443,16 @@ static int serve_loop(const ps5lm::glmf::EngineOptions& o) {
         std::fflush(stdout);
         eng.save_residency(resid);   // after the reply: the next start warms what this session used
         if (store.on()) store.commit(eng, true);   // S25: the next request (or a restart) finds this one on the drive
+    } catch (const ps5lm::glmf::RequestError& ex) {   // this request fails, the engine goes on from an empty context
+        eng.reset();
+        eng.adopt({}, {});
+        seq.clear();
+        g_pld.clear();
+        std::fprintf(stderr, "[glm] request failed: %s\n", ex.what());
+        std::string msg = ex.what();
+        for (char& ch : msg) if (ch == ' ') ch = '_';
+        std::printf("D reason=error msg=%s\n", msg.c_str());
+        std::fflush(stdout);
     }
     if (o.prof2) eng.prof_report();   // 2026-11-20: decode + verify kernel tables at Q (test runs)
     return 0;

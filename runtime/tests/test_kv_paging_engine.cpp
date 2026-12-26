@@ -225,8 +225,44 @@ struct KvPagingTest {
         CHECK(e.kvp_on() && e.kvp_cut_ == (POS - 4096) / 256 * 256);
         CHECK(pool_ok() < before);
     }
+    // A long prefill: its rows sit in pages between those of the growing KV. Afterwards only what the KV needs stays retired.
+    void prefill_rows_go_back() {
+        load(20000);
+        const uint32_t before = pool_ok();
+        VkDeviceSize al = 0;
+        uint32_t bits = 0;
+        const uint64_t part = 30ull << 20;
+        e.cek_.b = e.ctx_.create_sparse(2 * part, al, bits);
+        CHECK(e.ek_page_ % al == 0);
+        e.ek_grow_buf(e.cek_, part);
+        e.n_slots_live_ = e.n_slots_ - uint32_t(e.ek_retired_);
+        e.ek_ensure(26000);                                   // the KV grows from below the chunk's pages
+        e.ek_grow_buf(e.cek_, 2 * part);
+        e.n_slots_live_ = e.n_slots_ - uint32_t(e.ek_retired_);
+        const uint32_t during = pool_ok();
+        CHECK(during > before + 2 * part / SB1);
+        e.carry_release();
+        CHECK(pool_ok() == during);                           // still held: the next chunk would take them again
+        e.ek_settle();
+        const uint32_t after = pool_ok();
+        rows_ok(0, 20224);
+        load(20000);
+        e.ek_ensure(26000);
+        CHECK(after <= pool_ok() + 4);                        // as if the prefill had never needed them
+        e.ek_settle();
+        rows_ok(0, 20224);
+        e.reset();
+        CHECK(pool_ok() == 0);
+        // a growth that cannot be served leaves an engine that serves the next request
+        bool refused = false;
+        try { e.ek_grow_buf(e.cek_, 1ull << 40); } catch (const RequestError&) { refused = true; }
+        CHECK(refused && e.ek_retired_ > 0);
+        e.reset();
+        CHECK(pool_ok() == 0 && e.ek_free_.empty());
+    }
     int run() {
         build();
+        prefill_rows_go_back();
         load(POS);
         pool_ok();
         rows_ok(0, 60160);
