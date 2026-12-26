@@ -76,11 +76,28 @@ Not run on the console. There it costs one more submit and wait per QSA layer an
 out, so decode past the window will be slower. To check: a needle test beyond the window (`QWEN4_RES_CTX_CAP=16384` makes
 the window small), and tok/s before and after.
 
-## Open: a long prefill gets its cold blocks one chunk late
+## Fixed: a long prefill got its cold blocks one chunk late
 
-Found by reading the code, not measured. `prefill_chunk()` loads the blocks of all layers, but after the chunk has run
-(`spill_prefill_sel_guard`), so a block that is cold when a chunk selects it is skipped in that chunk. `prefill_slot()`
-(several agents) loads before each layer's attention.
+`prefill_chunk()` (one agent) loaded the blocks of all layers after the chunk had run, so a block that was cold when a chunk
+selected it was skipped in that chunk. If the blocks one layer selected for the whole chunk did not fit the window, the
+prefill stopped with "no unpinned slot available".
+
+Now it stops in every QSA layer like decode does (`emit_qsa_attn_pf`). If the window cannot hold the blocks of the whole
+chunk, the attention runs for as many tokens at a time as it can hold. While nothing has been evicted nothing changes.
+Same test, with 16-token chunks:
+
+| 24,000 tokens, selected rows not in memory | before | after |
+|---|---|---|
+| 4,096-token window | stopped with the error above | 0 |
+| 12,288-token window | 21% | 0 |
+
+Not run on the console. The cost there is one more submit and wait per QSA layer and chunk, and more of both, with repeated
+reads, when a chunk has to be split. A larger window or a smaller `--prefill-chunk` avoids the split.
+
+## Open: several agents and a small window
+
+`prefill_slot()` already loads before each layer's attention, but it does not split a chunk: blocks beyond the window are
+skipped silently. This needs one chunk to select more distinct blocks than the window holds. From reading the code.
 
 ## The 125B engine
 

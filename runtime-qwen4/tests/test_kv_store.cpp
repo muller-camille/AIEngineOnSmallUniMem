@@ -106,11 +106,6 @@ static void evict_and_reload(const std::string& dir) {
     std::vector<uint32_t> bmp(MAX_CTX / 128);
     auto want = pick(rng, pos / 4, 700);
     for (uint32_t b : want) bmp[b / 32] |= 1u << (b % 32);
-    r.pg.bitmap_union_load(bmp.data(), uint32_t(bmp.size()), pos);
-    for (uint32_t b : want) CHECK(r.holds(b));
-    want = pick(rng, pos / 4, 700);
-    std::fill(bmp.begin(), bmp.end(), 0);
-    for (uint32_t b : want) bmp[b / 32] |= 1u << (b % 32);
     r.pg.bitmap_union_load_slot(0, bmp.data(), uint32_t(bmp.size()), pos & ~3u, 4);
     for (uint32_t b : want) CHECK(r.holds(b));
     CHECK(r.consistent());

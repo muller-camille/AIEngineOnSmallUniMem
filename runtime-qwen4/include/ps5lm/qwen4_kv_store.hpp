@@ -280,31 +280,6 @@ public:
         drain();
     }
 
-    // Chunk-union variant: pin/load the distinct blocks marked in the GPU bitmap (per prefill layer).
-    void bitmap_union_load(const uint32_t* bmp, uint32_t bmp_words, uint32_t write_pos) {
-        if (!active) return;
-        ++pin_epoch;
-        uint32_t wb = write_pos >> 2u;
-        if (wb < max_blocks && blk_to_slot[wb] >= 0) touch_pin(blk_to_slot[wb]);
-        for (uint32_t w = 0; w < bmp_words; ++w) {
-            uint32_t v = bmp[w];
-            while (v) {
-                uint32_t b = w * 32u + uint32_t(__builtin_ctz(v));
-                v &= v - 1u;
-                if (b >= max_blocks) break;
-                int32_t s = blk_to_slot[b];
-                if (s >= 0) {
-                    touch_pin(s);
-                } else if (blk_flushed[b]) {
-                    uint32_t ns = alloc_slot(b);
-                    load_block_into_slot(b, ns);  // alloc pins the new slot for this epoch
-                }
-                // never-flushed (unwritten) blocks stay kv_map-invalid; the QSA guard skips them
-            }
-        }
-        drain();
-    }
-
     // Decode: pin all write blocks + selected blocks (and dense prefix if pos <= 2051) of nb tokens in one epoch, then load
     // the cold ones. A null list pins only that token's write block.
     void ensure_selected_tokens_batch(const uint32_t* const* sels, const uint32_t* blk_bases,

@@ -1,5 +1,5 @@
-// Decode past the RAM window: does every attention layer see every block it selected? Runs the engine's own step(),
-// verify_batch() and mtp_step() on any Vulkan 1.3 device (lavapipe is enough) with a generated empty model and stand-in
+// Decode and prefill past the RAM window: does every attention layer see every block it selected? Runs the engine's own step(),
+// verify_batch(), mtp_step() and prefill_chunk() on any Vulkan 1.3 device (lavapipe is enough) with a generated empty model and stand-in
 // kernels (tests/standin) that count rows they cannot see. argv: directory of the real .spv files (for the names),
 // directory of the stand-ins. Exit 77 = skipped.
 #include "ps5lm/qwen4_flash.hpp"
@@ -86,14 +86,14 @@ struct Run {
     uint32_t tok() { return rng() % 1000; }
     uint32_t* st(uint32_t q) { return static_cast<uint32_t*>(e.trunk_buf.map) + 1024 * (2 + q); }  // q = 0..9 trunk, 10 MTP
     void mtp_rows(uint32_t p0, uint32_t p1) { for (uint32_t p = p0; p < p1; ++p) e.mtp_step(tok(), p, true, false); }
-    void report(const char* what) {
+    void report(const char* what, uint32_t at = 0) {  // at = 4: prefill counters
         uint64_t rows = 0, cold = 0, wrong = 0, lost = 0;
         uint32_t bad = 0;
         for (uint32_t q = 0; q < 11; ++q) {
             const uint32_t* s = st(q);
-            CHECK(s[0] > 0);
-            rows += s[0]; cold += s[1]; wrong += s[2]; lost += s[3];
-            bad += s[1] || s[2] || s[3];
+            CHECK(s[at] > 0);
+            rows += s[at]; cold += s[at + 1]; wrong += s[at + 2]; lost += s[3];
+            bad += s[at + 1] || s[at + 2] || s[3];
         }
         const uint64_t loads = e.kv_spill.stat_loads;
         std::printf("  %-28s %9llu rows selected, %8llu not in memory (%.1f%%), %llu wrong, %llu not written, %u of 11 layers affected, %llu blocks loaded\n", what,
@@ -120,7 +120,7 @@ struct Run {
         for (int mode = 0; mode < 3; ++mode) {  // recorded once, recorded each time (experts on the SSD), profiled
             e.has_pooled_layers = mode == 1;
             e.opt.prof = mode == 2;
-            const char* names[3][2] = {{"step", "verify + drafts"}, {"step, hybrid", "verify + drafts, hybrid"}, {"step, --prof", "verify + drafts, --prof"}};
+            const char* names[3][3] = {{"step", "verify + drafts", "prefill"}, {"step, hybrid", "verify + drafts, hybrid", "prefill, hybrid"}, {"step, --prof", "verify + drafts, --prof", "prefill, --prof"}};
             for (int i = 0; i < 6; ++i) {
                 e.step(tok(), i % 3 != 0);
                 mtp_rows(e.pos - 1, e.pos);
@@ -134,6 +134,12 @@ struct Run {
                 e.commit_verify(1 + rng() % nb);
             }
             report(names[mode][1]);
+            for (uint32_t k : {16u, 16u, 11u}) {  // two full chunks and the end of a prompt
+                std::vector<uint32_t> t(k), nx(k);
+                for (auto& x : t) x = tok();
+                e.prefill_chunk(t.data(), k, k < 16u, nx.data(), k);
+            }
+            report(names[mode][2], 4);
         }
         e.has_pooled_layers = false;
         e.opt.prof = false;
@@ -155,7 +161,7 @@ int main(int argc, char** argv) {
         fs::copy_file(fs::path(argv[2]) / "idx_select.spv", d / "spv" / "qwen4_idx_select.spv", fs::copy_options::overwrite_existing);
         fs::copy_file(fs::path(argv[2]) / "qsa.spv", d / "spv" / "qwen4_qsa_q4.spv", fs::copy_options::overwrite_existing);
         rc = 0;
-        for (uint32_t win : {4096u, 12288u}) {  // the small window cannot hold the selections of 4 tokens together
+        for (uint32_t win : {4096u, 12288u}) {  // the small window cannot hold the selections of 4 tokens, or of a chunk, together
             ::setenv("QWEN4_RES_CTX_CAP", std::to_string(win).c_str(), 1);
             EngineOpts o;
             o.dir = d; o.prefix = "t"; o.shaders = d / "spv"; o.max_ctx = 32768; o.kv_bits = 4; o.mtp = true; o.sparse_idx = true;
