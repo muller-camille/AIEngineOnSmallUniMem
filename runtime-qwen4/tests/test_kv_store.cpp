@@ -182,8 +182,37 @@ static void damaged_session_is_refused(const std::string& dir) {
     r.pg.reset();
     CHECK(ss.restore(r.eng(), id, 20000) == 0);
     CHECK(!r.pg.has_spilled());
+    CHECK(ss.ss.empty());  // a later save must not add to it
     r.prefill(20000);  // the pager is usable afterwards
     CHECK(r.consistent());
+}
+
+// A save that replaces the end of a conversation and dies halfway: what is on the drive must not claim the old tokens.
+static void interrupted_save_is_consistent(const std::string& dir) {
+    std::vector<uint32_t> x(12000, 7), y(12000, 7);
+    for (size_t i = 6000; i < y.size(); ++i) y[i] = 9;
+    Rig r(dir, 16384);
+    int id = -1;
+    {
+        Q4SessionStore ss;
+        ss.open(dir + "/cut", "fp", 16.0);
+        std::vector<uint32_t> head(x.begin(), x.begin() + 4096);
+        r.write(0, 4096);
+        CHECK(ss.save(r.eng(), id, head));
+        r.write(4096, 12000 - 4096);
+        CHECK(ss.save(r.eng(), id, x));
+        r.write(6000, 6000, 2);
+        CHECK(::mkdir((ss.ss[size_t(id)].dir + "/rs.12000.tmp").c_str(), 0755) == 0);  // the save stops after the KV blocks
+        CHECK(!ss.save(r.eng(), id, y));
+    }
+    Q4SessionStore ss;  // the next start
+    ss.open(dir + "/cut", "fp", 16.0);
+    CHECK(ss.ss.size() == 1);
+    CHECK(ss.best(x, x.size()).pos == 4096);
+    ::unlink((ss.ss[0].dir + "/rs.4096").c_str());  // a checkpoint without its file is not offered
+    Q4SessionStore s2;
+    s2.open(dir + "/cut", "fp", 16.0);
+    CHECK(s2.best(x, x.size()).pos == 0);
 }
 
 static void read_error_leaves_no_garbage_mapped(const std::string& dir) {
@@ -227,6 +256,7 @@ int main() {
     adjacent_blocks_are_merged(dir);
     restore_any_size(dir);
     damaged_session_is_refused(dir);
+    interrupted_save_is_consistent(dir);
     read_error_leaves_no_garbage_mapped(dir);
     write_error_forgets_the_copy(dir);
     (void)!std::system(("rm -rf ./" + dir).c_str());

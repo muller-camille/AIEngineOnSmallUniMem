@@ -515,6 +515,7 @@ public:
             if (ntok) read_all(fd, s.toks.data(), ntok * 4ull);
             if (nck)  read_all(fd, s.ck.data(), nck * 4ull);
             s.foreign = (f != fp);
+            s.ck.erase(std::remove_if(s.ck.begin(), s.ck.end(), [&](uint32_t c) { return ::access((s.dir + "/rs." + std::to_string(c)).c_str(), R_OK) != 0; }), s.ck.end());
             ::close(fd);
             return true;
         } catch (...) { ::close(fd); return false; }
@@ -570,6 +571,13 @@ public:
         return h;
     }
 
+    void drop(int i) {
+        remove_dir(ss[size_t(i)].dir);
+        ss.erase(ss.begin() + i);
+        if (bound == i) bound = -1;
+        else if (bound > i) --bound;
+    }
+
     void evict_if_needed() {
         auto tot_b = [&]() { uint64_t t = 0; for (const auto& s : ss) t += s.bytes; return t; };
         while (ss.size() > 1 && double(tot_b()) > cap_gb * 1e9) {
@@ -579,9 +587,7 @@ public:
                 if (victim < 0 || ss[i].last_use < ss[victim].last_use) victim = int(i);
             }
             if (victim < 0) break;
-            remove_dir(ss[victim].dir);
-            ss.erase(ss.begin() + victim);
-            if (bound > victim) --bound;
+            drop(victim);
         }
     }
 
@@ -601,6 +607,12 @@ public:
     static uint64_t rk_tail_bytes(const Eng& e) { return e.idx_rk ? uint64_t(e.n_qsa_layers) * 4ull * 256ull : 0ull; }
     static uint64_t rs_bytes(const Eng& e) { return e.gdn_S_sz + e.gdn_conv_sz + e.ple_conv_sz + e.hyper_sz + rk_tail_bytes(e); }
 
+    static void sync_close(int fd) {  // the data is on the drive before the meta that describes it
+        const bool ok = ::fdatasync(fd) == 0;
+        ::close(fd);
+        if (!ok) throw std::runtime_error("kv-store sync failed");
+    }
+
     // Incrementally persist new KV + idx_pk blocks [start_blk, n_blk) and one rs.<pos> checkpoint.
     bool save(Eng e, int& bidx, const std::vector<uint32_t>& toks) {
         if (!on || !e.pg || toks.empty()) return false;
@@ -618,17 +630,17 @@ public:
                 bound = bidx;
                 fresh = true;
             }
+            bound = bidx;
             auto& s = ss[bidx];
             const size_t l = lcp(s.toks, toks);
             if (l < s.toks.size()) {
                 const uint32_t safe_l = uint32_t(l & ~size_t(3));
-                std::vector<uint32_t> kept;
-                for (uint32_t c : s.ck) {
-                    if (c <= safe_l) kept.push_back(c);
-                    else ::unlink((s.dir + "/rs." + std::to_string(c)).c_str());
-                }
+                std::vector<uint32_t> kept, gone;
+                for (uint32_t c : s.ck) (c <= safe_l ? kept : gone).push_back(c);
                 s.ck = std::move(kept);
                 s.toks.resize(l);
+                write_meta(s);  // first: the blocks it describes are about to be replaced
+                for (uint32_t c : gone) ::unlink((s.dir + "/rs." + std::to_string(c)).c_str());
             }
             const uint32_t pos = uint32_t(toks.size());
             const uint32_t n_blk = (pos + 3u) / 4u;
@@ -649,7 +661,7 @@ public:
                     if (::pwrite(fd, pg->io_buf.data(), pg->disk_stride, off_t(uint64_t(b) * pg->disk_stride)) != ssize_t(pg->disk_stride)) { ::close(fd); return false; }
                 }
                 if (::ftruncate(fd, off_t(uint64_t(n_blk) * pg->disk_stride)) != 0) { ::close(fd); return false; }
-                ::close(fd);
+                sync_close(fd);
             }
             if (e.idx_pk && e.n_qsa_layers > 0) {
                 const uint64_t pk_rec = uint64_t(e.n_qsa_layers) * 132ull;
@@ -663,8 +675,9 @@ public:
                     if (::pwrite(pfd, pk_tmp.data(), pk_rec, off_t(uint64_t(b) * pk_rec)) != ssize_t(pk_rec)) { ::close(pfd); return false; }
                 }
                 if (::ftruncate(pfd, off_t(uint64_t(n_full) * pk_rec)) != 0) { ::close(pfd); return false; }
-                ::close(pfd);
+                sync_close(pfd);
             }
+            std::vector<uint32_t> thinned;
             {
                 const std::string f = s.dir + "/rs." + std::to_string(pos);
                 int rfd = ::open((f + ".tmp").c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -683,7 +696,7 @@ public:
                     }
                     write_all(rfd, rk_tmp.data(), rk_tmp.size());
                 }
-                ::close(rfd);
+                sync_close(rfd);
                 if (::rename((f + ".tmp").c_str(), f.c_str()) != 0) return false;
                 if (std::find(s.ck.begin(), s.ck.end(), pos) == s.ck.end()) s.ck.push_back(pos);
                 std::sort(s.ck.begin(), s.ck.end());
@@ -693,7 +706,7 @@ public:
                     if (keep.size() < max_ck && keep.back() >= s.ck[i] + ck_gap) {
                         keep.push_back(s.ck[i]);
                     } else {
-                        ::unlink((s.dir + "/rs." + std::to_string(s.ck[i])).c_str());
+                        thinned.push_back(s.ck[i]);
                     }
                 }
                 std::reverse(keep.begin(), keep.end());
@@ -701,14 +714,17 @@ public:
             }
             s.toks = toks;
             s.last_use = ++clock_v;
-            s.bytes = dir_bytes(s.dir);
             write_meta(s);
+            for (uint32_t c : thinned) ::unlink((s.dir + "/rs." + std::to_string(c)).c_str());
+            s.bytes = dir_bytes(s.dir);
             evict_if_needed();
+            bidx = bound;  // removing an older session moved this one
             return true;
         } catch (...) { return false; }
     }
 
-    // Restore conversation `idx` at checkpoint `ck` into the (already reset) engine. Returns ck, or 0 on failure.
+    // Restore conversation `idx` at checkpoint `ck` into the (already reset) engine. Returns ck, or 0 on failure; the
+    // damaged session is then removed (a later save would only add its newest blocks to it).
     uint32_t restore(Eng e, int idx, uint32_t ck) {
         if (!on || idx < 0 || idx >= int(ss.size()) || ck == 0 || ck > s_max_ctx()) return 0;
         auto& s = ss[idx];
@@ -718,7 +734,7 @@ public:
             const uint32_t n_blk = (ck + 3u) / 4u;
             {
                 const int fd = pg->io.open_file(s.dir + "/kv.bin", O_RDONLY | O_CLOEXEC, 0);
-                if (fd < 0) return 0;
+                if (fd < 0) throw std::runtime_error("no kv.bin");
                 try { pg->adopt_file(fd, n_blk); } catch (...) { ::close(fd); throw; }
                 ::close(fd);
             }
@@ -763,6 +779,7 @@ public:
         } catch (const std::exception& ex) {
             std::fprintf(stderr, "[qwen4] kv-store: restore of %s at %u failed: %s\n", s.dir.c_str(), ck, ex.what());
             pg->reset();
+            drop(idx);
             return 0;
         }
     }

@@ -24,6 +24,22 @@ std::vector<uint32_t> parse_u32_csv(const std::string& s) {
     return out;
 }
 
+static double to_num(const std::string& s, double d) {  // not a number: the default, not an exception
+    char* end = nullptr;
+    const double v = std::strtod(s.c_str(), &end);
+    return end == s.c_str() || *end || !std::isfinite(v) ? d : v;
+}
+
+static bool read_line(std::string& line) {  // a command of any length (a long prompt is one line of ids, over 1 MB)
+    char b[1 << 16];
+    line.clear();
+    while (std::fgets(b, sizeof b, stdin)) {
+        line += b;
+        if (!line.empty() && line.back() == '\n') return true;
+    }
+    return !line.empty();
+}
+
 bool cancel_pending() {
     struct pollfd p{0, POLLIN, 0};
     if (::poll(&p, 1, 0) > 0 && (p.revents & POLLIN)) {
@@ -359,7 +375,6 @@ int serve_loop(const ps5lm::qwen4::EngineOpts& opt, uint32_t mtp_k, double mtp_g
     gate.mode = mtp_gate;
     uint64_t nreq = 0;
     std::string line;
-    std::vector<char> lbuf(1 << 20);
     using C = std::chrono::steady_clock;
 
     struct BatchSlot {
@@ -425,8 +440,7 @@ int serve_loop(const ps5lm::qwen4::EngineOpts& opt, uint32_t mtp_k, double mtp_g
         else if (eng.slots[s].pos + 1u >= eng.slot_ctx) finish_bslot(s, "context");
     };
 
-    while (std::fgets(lbuf.data(), int(lbuf.size()), stdin)) {
-        line.assign(lbuf.data());
+    while (read_line(line)) {
         while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
         if (line.empty() || line == "X") continue;
         if (line == "Q") break;
@@ -491,7 +505,7 @@ int serve_loop(const ps5lm::qwen4::EngineOpts& opt, uint32_t mtp_k, double mtp_g
                 }
                 auto num = [&](const char* k, double d) {
                     auto it = kv.find(k);
-                    return (it == kv.end() || it->second.empty()) ? d : std::stod(it->second);
+                    return it == kv.end() ? d : to_num(it->second, d);
                 };
                 uint32_t s = uint32_t(num("slot", 0));
                 if (s >= 4u) { std::printf("E bad slot\n"); std::fflush(stdout); continue; }
@@ -642,7 +656,7 @@ int serve_loop(const ps5lm::qwen4::EngineOpts& opt, uint32_t mtp_k, double mtp_g
         }
         auto num = [&](const char* k, double d) {
             auto it = kv.find(k);
-            return (it == kv.end() || it->second.empty()) ? d : std::stod(it->second);
+            return it == kv.end() ? d : to_num(it->second, d);
         };
         auto ids = parse_u32_csv(kv["ids"]);
         auto stops = parse_u32_csv(kv["stop"]);
@@ -680,14 +694,21 @@ int serve_loop(const ps5lm::qwen4::EngineOpts& opt, uint32_t mtp_k, double mtp_g
         }
         if (has_vis) seq_has_vis = true;
         if (!has_vis && !seq_has_vis && eng.sess_on() && ids.size() >= 256 && reuse < ids.size()) {
-            auto hit = eng.sess_best(ids, ids.size());
+            auto hit = eng.sess_best(ids, ids.size() - 1);  // at least one token must run: it makes the logits
             if (hit.s >= 0 && hit.pos > reuse) {
                 if (!did_reset) { eng.reset(); seq.clear(); }
-                sess_bound = hit.s;
+                reuse = 0;  // if the restore fails the engine is empty
+                sess_bound = -1;
+                sess_saved_len = 0;
                 const uint32_t r = eng.session_restore(hit.s, hit.pos);
                 if (r > 0) {
                     reuse = r;
                     sess_saved_len = r;
+                    // Saving to the same session cuts it where this prompt differs. Do that for a continued conversation, not
+                    // for another one that only starts the same (system prompt, tools): that one gets its own session.
+                    const auto& old = eng.sess.ss[hit.s].toks;
+                    const size_t lost = old.size() - ps5lm::qwen4::Q4SessionStore::lcp(old, ids);
+                    if (lost <= std::max<size_t>(1024, old.size() / 4)) sess_bound = hit.s;
                     seq.assign(ids.begin(), ids.begin() + r);
                     std::fprintf(stderr, "[qwen4] kv-store: resumed %u tokens (session %d)\n", r, hit.s);
                 }
@@ -868,6 +889,9 @@ int serve_loop(const ps5lm::qwen4::EngineOpts& opt, uint32_t mtp_k, double mtp_g
                                 bonus = pick_tok(D);
                             }
                             eng.commit_verify(acc);
+                            if (acc == 1 + D) {  // all accepted: the MTP row of the last draft was never written, and the next draft starts after it
+                                eng.mtp_step(cand[D], base_pos + D, true, false, nullptr, D - 1);
+                            }
                             for (uint32_t j = 0; j < acc; ++j) seq.push_back(cand[j]);
                             if (stopped) break;
                             nxt = bonus;
@@ -904,6 +928,13 @@ int serve_loop(const ps5lm::qwen4::EngineOpts& opt, uint32_t mtp_k, double mtp_g
         }
         std::fflush(stdout);
         vis_queue.clear();
+        if (cancelled && use_vis_arr && seq.size() < ids.size()) {  // rope_delta counts images that were never fed: do not reuse this state
+            eng.reset();
+            seq.clear();
+            seq_has_vis = false;
+            sess_bound = -1;
+            sess_saved_len = 0;
+        }
         if (!seq_has_vis && eng.sess_on() && seq.size() >= 256 && (sess_bound < 0 || seq.size() >= sess_saved_len + 256)) {
             eng.session_save(sess_bound, seq);
             if (sess_bound >= 0) sess_saved_len = seq.size();
@@ -1169,6 +1200,9 @@ int main(int argc, char** argv) {
                 }
             }
             eng.commit_verify(acc);
+            if (acc == 1 + D) {  // all accepted: the MTP row of the last draft was never written, and the next draft starts after it
+                eng.mtp_step(cand[D], base_pos + D, true, false, nullptr, D - 1);
+            }
             for (uint32_t j = 1; j < acc && produced + 1 < gen; ++j) {
                 out_ids.push_back(cand[j]);
                 ++produced;

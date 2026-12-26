@@ -179,19 +179,25 @@ struct Run {
     }
 };
 
-int main(int argc, char** argv) {
-    CHECK(argc == 3);
-    std::setvbuf(stdout, nullptr, _IOLBF, 0);
-    try { vk::Ctx c; } catch (const std::exception& ex) { std::printf("skipped: %s\n", ex.what()); return 77; }
-    const fs::path d = fs::current_path() / ("kv_decode_" + std::to_string(::getpid()));
+static void make_dir(const fs::path& d, const char* real, const fs::path& standin) {
     fs::create_directories(d / "spv");
     fs::create_directories(d / "store");
+    make_model(d);
+    for (auto& f : fs::directory_iterator(real)) fs::copy_file(standin / "noop.spv", d / "spv" / f.path().filename());
+    fs::copy_file(standin / "idx_select.spv", d / "spv" / "qwen4_idx_select.spv", fs::copy_options::overwrite_existing);
+    fs::copy_file(standin / "qsa.spv", d / "spv" / "qwen4_qsa_q4.spv", fs::copy_options::overwrite_existing);
+}
+
+int main(int argc, char** argv) {
+    const bool model_only = argc == 5 && !std::strcmp(argv[1], "--make-model");  // for test_serve.py: --make-model <dir> <real> <stand-ins>
+    CHECK(argc == 3 || model_only);
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
+    try { vk::Ctx c; } catch (const std::exception& ex) { std::printf("skipped: %s\n", ex.what()); return 77; }
+    if (model_only) { make_dir(argv[2], argv[3], argv[4]); return 0; }
+    const fs::path d = fs::current_path() / ("kv_decode_" + std::to_string(::getpid()));
     int rc = 1;
     try {
-        make_model(d);
-        for (auto& f : fs::directory_iterator(argv[1])) fs::copy_file(fs::path(argv[2]) / "noop.spv", d / "spv" / f.path().filename());
-        fs::copy_file(fs::path(argv[2]) / "idx_select.spv", d / "spv" / "qwen4_idx_select.spv", fs::copy_options::overwrite_existing);
-        fs::copy_file(fs::path(argv[2]) / "qsa.spv", d / "spv" / "qwen4_qsa_q4.spv", fs::copy_options::overwrite_existing);
+        make_dir(d, argv[1], argv[2]);
         rc = 0;
         for (uint32_t win : {4096u, 12288u}) {  // the small window cannot hold the selections of 4 tokens, or of a chunk, together
             ::setenv("QWEN4_RES_CTX_CAP", std::to_string(win).c_str(), 1);

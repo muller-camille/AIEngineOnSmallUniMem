@@ -263,7 +263,7 @@ public:
 
     struct SlotState {
         uint32_t pos = 0;
-        std::array<uint32_t, 2> hist{0, 0};
+        std::array<uint32_t, 2> hist{EmbedNgramLoader::EOS, EmbedNgramLoader::EOS};  // like emb.reset_context()
     };
     std::array<SlotState, 4> slots{};
     uint32_t slot_ctx = 0;
@@ -600,7 +600,7 @@ public:
         e.gdn_S = (const uint8_t*)gdn_S_ring[state_idx].map; e.gdn_S_sz = gdn_S_ring[state_idx].size;
         e.gdn_conv = (const uint8_t*)gdn_conv_ring[state_idx].map; e.gdn_conv_sz = gdn_conv_ring[state_idx].size;
         e.ple_conv = (const uint8_t*)ple_conv_ring[state_idx].map; e.ple_conv_sz = ple_conv_ring[state_idx].size;
-        e.hyper = (const uint8_t*)scratch_buf.map + sc.hyper; e.hyper_sz = 8192ull * 4ull;
+        e.hyper = (const uint8_t*)scratch_buf.map + sc.hyper + uint64_t(last_hyper_slot) * 8192ull * 4ull; e.hyper_sz = 8192ull * 4ull;
         return e;
     }
     bool sess_on() const { return sess.on; }
@@ -619,6 +619,12 @@ public:
         const uint32_t r = sess.restore(eh, idx, ck);
         if (r > 0) {
             pos = r; state_idx = 0; last_hyper_slot = 0;
+            if (idx_rk_pos_buf.map)  // the unfinished block is pooled with these positions (stored sessions are text only: index = position)
+                for (uint32_t l = 0; l < (opt.mtp ? 11u : 10u); ++l)
+                    for (uint32_t p = r & ~3u; p < r; ++p) {
+                        const uint32_t v[4] = {p, p, p, 0u};
+                        std::memcpy(static_cast<uint8_t*>(idx_rk_pos_buf.map) + (uint64_t(l) * 1024ull + (p & 1023u)) * 16ull, v, 16);
+                    }
             const auto& t = sess.ss[idx].toks;
             emb.hist[0] = (r >= 2) ? t[r - 2] : 0u;
             emb.hist[1] = (r >= 1) ? t[r - 1] : 0u;
@@ -3616,6 +3622,7 @@ private:
                 std::fprintf(stderr, "[qwen4] auto max_ctx=%u (kv=%u-bit %llu B/pos/L, sparse=%d, MemAvailable+GPUReclaim - 256 MiB reserve = %.0f MiB usable)\n",
                              opt.max_ctx, opt.kv_bits, (unsigned long long)kv_pos_bytes(), opt.sparse_idx ? 1 : 0, double(usable_b) / (1 << 20));
             }
+            opt.max_ctx = std::max<uint32_t>(opt.max_ctx, 4096u);  // the four agent slots need 1024 each
             res_ctx = opt.max_ctx;
         } else {
             // NVMe spill: max_ctx = logical context (up to 1M, NVMe-backed), res_ctx = RAM-resident window
