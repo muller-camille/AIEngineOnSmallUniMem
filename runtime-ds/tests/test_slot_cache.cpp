@@ -107,7 +107,29 @@ static void cold_insert_is_next_victim() {
     CHECK(keys.size() == 3 && keys[0] == 5 && keys[1] == 4);
 }
 
+static void retired_slots_come_back() {
+    // S20 elastic KV: slots lent to the KV before and after their first use return and are each usable exactly once.
+    for (Policy p : {Policy::LRU, Policy::LFU, Policy::CLOCK}) {
+        SlotCache c(4, 64, 16, p);
+        for (uint32_t e = 0; e < 8; ++e) get(c, 0, e);
+        for (SlotId s : {15u, 14u, 13u, 12u, 3u, 2u}) CHECK(c.retire(s));
+        for (SlotId s : {2u, 3u, 12u, 13u, 14u, 15u}) c.unretire(s);
+        std::vector<int> used(16, 0);
+        for (uint32_t e = 0; e < 16; ++e) {
+            auto r = c.lookup_or_assign(1, e);
+            CHECK(r.slot != kNoSlot && !r.hit);
+            if (r.slot == kNoSlot) return;
+            ++used[r.slot];
+            c.pin(r.slot);
+            c.mark_ready(r.slot);
+        }
+        for (int u : used) CHECK(u == 1);
+        CHECK(c.lookup_or_assign(2, 0).slot == kNoSlot);  // everything pinned: refused, not an endless walk
+    }
+}
+
 int main() {
+    retired_slots_come_back();
     cold_insert_is_next_victim();
     lru_matches_python_hand_checks();
     lru_evicts_least_recent();

@@ -12,6 +12,7 @@ import os
 import queue
 import re
 import signal
+import select
 import socket
 import subprocess
 import threading
@@ -149,6 +150,13 @@ class Engine:
                 f"r={f('repetition_penalty', 1.0)} pp={f('presence_penalty', 0.0)} fp={f('frequency_penalty', 0.0)} "
                 f"s={f('seed', 0)} stop={','.join(map(str, STOP_IDS))} ids={','.join(map(str, ids))}")
 
+    @staticmethod
+    def _end(st):
+        """A finished request, or one the engine could not serve (it takes the next)."""
+        if st.get("reason") == "error":
+            return ("E", "engine: " + st.get("msg", "request failed").replace("_", " "))
+        return ("D", st)
+
     def _run_single(self, req):
         if req["vis_path"]:
             try:
@@ -191,7 +199,7 @@ class Engine:
                     self._record_done(st)
                     m0["reused"] = int(st.get("reused", 0))
                     m0["tps"] = float(st.get("tps", 0))
-                    req["q"].put(("D", st))
+                    req["q"].put(self._end(st))
                     return
         finally:
             m0["active"] = False
@@ -237,6 +245,11 @@ class Engine:
                         len(self._slot_seq[j]) >= 4096 or (j in active and len(active[j]["_seq"]) >= 4096)
                         for j in range(self.max_batch) if j != s
                     ))
+                    if st.get("reason") == "error":   # the engine starts empty again: nothing is left in any slot
+                        self._slot_seq = [[] for _ in self._slot_seq]
+                        self._slot_meta[s].update({"active": False, "pos": 0, "last_used": time.time()})
+                        r["q"].put(self._end(st))
+                        continue
                     if cancelled_early or tiny_oneshot:
                         self._slot_seq[s] = []
                         if free_q is not None:
@@ -521,18 +534,30 @@ class ChatTemplate:
             eff = "low"
         norm_msgs = self._normalize_messages(messages)
         if self.tpl is not None:
-            try:
+            def run(ms):
                 return self.tpl.render(
-                    messages=norm_msgs,
+                    messages=ms,
                     tools=tools or [],
                     add_generation_prompt=add_generation_prompt,
                     enable_thinking=(eff != "off"),
                     reasoning_effort=eff,
                     preserve_thinking=True,
                 )
+            # No plain ChatML after an error: it would drop the tools, the tool calls and the images without a word.
+            try:
+                return run(norm_msgs)
             except Exception as e:
-                print(f"[qwen4_server] chat_template render error: {e}", flush=True)
-        # Fallback ChatML format
+                err = e
+            if any(m.get("role") == "system" for m in norm_msgs[1:]):
+                # Templates may refuse a system message that is not the first (clients send them, _tool_choice_note adds
+                # one). As a user message it stays where it is, so the prompt before it can still be reused.
+                try:
+                    return run(norm_msgs[:1] + [dict(m, role="user") if m.get("role") == "system" else m for m in norm_msgs[1:]])
+                except Exception as e:
+                    err = e
+            print(f"[qwen4_server] chat template error: {type(err).__name__}: {err}", flush=True)
+            raise ValueError(f"the model's chat template refused these messages: {err}") from err
+        # No chat_template.jinja next to the model: plain ChatML
         out = [f"<|im_start|>system\nReasoning effort is set to {eff}.<|im_end|>\n"]
         for m in norm_msgs:
             c = m.get("content", "")
@@ -1209,10 +1234,24 @@ def make_handler(eng, tok, tpl, enc, turns):
             except (BrokenPipeError, ConnectionResetError, OSError):
                 return False
 
+        _probed = None   # the request whose half-closed connection was probed
+
         def _client_left(self):
             """The client closed a request that has no stream to fail on. MSG_PEEK: a pipelined request stays in the socket."""
             try:
-                return self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+                if self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) != b"":
+                    return False
+                # No more input: a closed connection, or a client that only finished sending (HTTP allows it) and waits. An
+                # interim answer tells them apart: clients skip it, a closed connection refuses it (seen at the next look).
+                if self._probed is self.raw_requestline:
+                    look = select.poll()
+                    look.register(self.connection, 0)   # reports only POLLERR and POLLHUP: refused
+                    return bool(look.poll(0))
+                if self.request_version < "HTTP/1.1":   # knows no interim answers
+                    return True
+                self._probed = self.raw_requestline
+                self.connection.send(b"HTTP/1.1 100 Continue\r\n\r\n", socket.MSG_DONTWAIT)
+                return False
             except (BlockingIOError, InterruptedError):
                 return False
             except OSError:

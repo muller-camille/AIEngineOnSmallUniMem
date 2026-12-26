@@ -729,7 +729,7 @@ static int run_server(FlashEngine& e, const std::string& residency, uint32_t spe
                 e.resident_gib(), e.n_snapshots(), e.max_ctx(), store.count(), store.used_gb());
     std::fflush(stdout);
     uint64_t requests = 0;
-    while (in.next(line, true)) {
+    while (in.next(line, true)) try {
         if (line.empty()) continue;
         const char c = line[0];
         if (c == 'Q') break;
@@ -755,6 +755,11 @@ static int run_server(FlashEngine& e, const std::string& residency, uint32_t spe
         ++requests;
         const auto& ids = rq.ids;
         const size_t n = ids.size();
+        if (std::any_of(ids.begin(), ids.end(), [&](int64_t t) { return t < 0 || t >= int64_t(e.vocab()); })) {
+            std::printf("D reason=error msg=token_id_out_of_range prompt=%zu\n", n);
+            std::fflush(stdout);
+            continue;
+        }
         if (n >= e.max_ctx()) { std::printf("D reason=ctx prompt=%zu\n", n); std::fflush(stdout); continue; }
         smp.rng.seed(rq.sp.seed ? rq.sp.seed : 0x5eed + requests);
 
@@ -970,6 +975,16 @@ static int run_server(FlashEngine& e, const std::string& residency, uint32_t spe
         page_report(kp0, e.stats(), gen);
         e.selstat_report();  // S32 tiering probe (PS5LM_SELSTAT=1), to stderr
         if (store.on()) store.commit(e, true);  // after the reply: the next request finds this one on the drive
+    } catch (const RequestError& ex) {  // this request fails, the engine goes on from an empty context
+        g_pf_progress = nullptr;
+        g_pld.clear();
+        e.reset();
+        e.adopt({}, {});
+        std::fprintf(stderr, "request failed: %s\n", ex.what());
+        std::string msg = ex.what();
+        for (char& ch : msg) if (ch == ' ') ch = '_';
+        std::printf("D reason=error msg=%s\n", msg.c_str());
+        std::fflush(stdout);
     }
     if (!residency.empty()) e.save_residency(residency);
     return 0;

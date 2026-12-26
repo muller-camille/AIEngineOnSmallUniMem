@@ -51,7 +51,9 @@ SYSCTLS=(vm.min_free_kbytes=16384 vm.watermark_boost_factor=0 vm.watermark_scale
          kernel.timer_migration=0 kernel.sched_autogroup_enabled=0 kernel.numa_balancing=0 kernel.printk="3 3 3 3"
          vm.hugetlb_optimize_vmemmap=1)
 # swiotlb: the 64 MiB default bounce pool peaked at 277 of 32,768 slabs (~0.5 MiB) on this console -> 4096 slabs = 8 MiB
-BOOT_PARAMS=(kho=off udmabuf.size_limit_mb=16384 nowatchdog nmi_watchdog=0 init_on_alloc=0 init_on_free=0 swiotlb=4096)
+# ttm.*, amdgpu.gttsize: let the GPU address 14 GiB of the 16 (4,194,304 pages); without them the engine cannot get its pool
+BOOT_PARAMS=(kho=off udmabuf.size_limit_mb=16384 ttm.pages_limit=4194304 ttm.page_pool_size=4194304 amdgpu.gttsize=14336
+             nowatchdog nmi_watchdog=0 init_on_alloc=0 init_on_free=0 swiotlb=4096)
 # units that socket/dbus activation brings straight back: masked for this boot only (/run), unmasked by `off`
 RUNTIME_MASK=(systemd-homed.service systemd-coredumpd.service systemd-networkd.service systemd-userdbd.service)
 

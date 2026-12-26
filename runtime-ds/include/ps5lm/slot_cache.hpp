@@ -328,7 +328,11 @@ private:
         }
         // LRU: never-used slots first (in index order), then walk from the LRU end.
         while (fresh_[c] < cend_[c] && retired(fresh_[c])) ++fresh_[c];
-        if (fresh_[c] < cend_[c]) return fresh_[c]++;
+        if (fresh_[c] < cend_[c]) {
+            const SlotId s = fresh_[c]++;
+            if (policy_ == Policy::LRU) unlink(s);  // retired and unretired before its first use: already in the list
+            return s;
+        }
         if (cyc_on_) {  // S37 cycle-aware scan
             SlotId best = kNoSlot;
             double bk = std::numeric_limits<double>::infinity();

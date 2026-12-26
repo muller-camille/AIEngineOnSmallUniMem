@@ -59,17 +59,31 @@ dashboards' own tests pass. The scripts, the packers and the Anthropic-style end
 - Packers: a truncated download now stops them (it looped forever or left holes), and `convert_hf.py` records a shard before
   deleting it.
 
+## Second round: what the first one had left
+
+Checked here: the Qwen4 recovery, the slot cache, the pool return of the 125B engine, the servers and `keep_serving.sh` have tests.
+The GLM engine and the polled I/O are only compiled, and the start scripts only read. Nothing has run on the console.
+
+- **An error during a request no longer ends the engine.** The request gets an HTTP error (500, or an error event in a stream) and the
+  engine goes on from an empty context; stored sessions stay. Qwen4 does this for every error except a GPU failure (all agents of a
+  batch fail together, they share the KV pool); after three failures in a row it ends, to be started again. The 125B engine and GLM do it for errors raised before GPU work starts: context or
+  pool full, bad token, missing image. After an error in the middle of a pass they still end, because their GPU passes wait for the
+  host.
+- **`scripts/console/keep_serving.sh`** starts a failed server again, with the limits of `ps5lm-server.service` (30 s between tries,
+  3 starts in 15 minutes). `model_switch.sh`, `glm_restart.sh` and so the boot scripts use it, and stop it before they stop a server.
+  `glm_restart.sh` is installed as a copy in `/home/steam`: copy it again.
+- **A client that closes its sending side** and waits gets its answer. The server sends one `100 Continue`: a closed connection
+  refuses it, a waiting client skips it. HTTP/1.0 clients still count as gone.
+- **`ps5lm-min.sh cmdline`** sets `ttm.pages_limit`, `ttm.page_pool_size` and `amdgpu.gttsize` to the values `setup.sh doctor` and
+  `preflight.sh` ask for.
+- **`qwen4_server.py`** answers 400 with the template's message when the chat template fails, instead of dropping the tools and
+  images. A system message the template refuses because it is not the first is passed as a user message.
+- **GLM and the 125B engine** give expert slots back after a long prefill also when the context has grown past `--kv-base`: at the
+  first decoded token, the KV pages in the way are moved.
+- **Slot retirement in the plain LRU cache** (all four copies): a slot retired and returned before its first use was handed out twice.
+- **Polled I/O**: `runtime` and `runtime-ds` have the fix for the hang (`--iopoll`; the served setups do not use it).
+
 ## Known, not fixed
 
-- **An exception during generation still ends the Qwen4 and GLM engines.** The server stops with it; stored sessions survive.
-- **Nothing restarts a server started by `model_switch.sh`, `qwen4_boot.sh`, `glm_boot.sh` or `glm_restart.sh`.** After an
-  engine death port 8081 stays closed until the next switch or boot (before, it stayed open and failed every request).
-- **A client that closes its sending side** and then waits for an answer without a stream is treated as gone.
-- **`ps5lm-min.sh cmdline`** omits `ttm.pages_limit` and `amdgpu.gttsize`. The right values need the console.
-- **`qwen4_server.py`** falls back to a simpler chat format when the template fails. Refusing the request may be better; that
-  is a choice.
-- **GLM's expert pool** stays smaller after a long prefill. This costs speed only and has to be measured on the console.
-- **`runtime` and `runtime-ds`** lack two fixes from `runtime-qwen4` (slot retirement in the plain LRU cache, and a hang in polled
-  I/O). The served setups use neither.
-- **`runtime-glm/tools/glm_dash_rs`** does not compile (57 errors). The dashboard in use is `runtime-glm/tools/dash-rs`; the other
-  folder looks like an older draft.
+- **`runtime-glm/tools/glm_dash_rs`** does not compile (57 errors) and nothing uses it. The dashboard in use is
+  `runtime-glm/tools/dash-rs`; the other folder looks like an unfinished draft and can probably be deleted.

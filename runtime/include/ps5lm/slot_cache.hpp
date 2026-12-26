@@ -304,7 +304,11 @@ private:
         }
         // LRU: never-used slots first (in index order), then walk from the LRU end.
         while (fresh_[c] < cend_[c] && retired(fresh_[c])) ++fresh_[c];
-        if (fresh_[c] < cend_[c]) return fresh_[c]++;
+        if (fresh_[c] < cend_[c]) {
+            const SlotId s = fresh_[c]++;
+            if (policy_ == Policy::LRU) unlink(s);  // retired and unretired before its first use: already in the list
+            return s;
+        }
         if (policy_ == Policy::LFU) {  // lazy min-heap: skip stale entries, set aside non-evictable ones
             auto& h = heap_[c];
             SlotId out = kNoSlot;

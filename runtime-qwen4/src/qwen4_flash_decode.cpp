@@ -398,7 +398,9 @@ int serve_loop(const ps5lm::qwen4::EngineOpts& opt, uint32_t mtp_k, double mtp_g
     std::array<BatchSlot, 4> bslots{};
     uint32_t pf_tick = 0;
     uint32_t pf_rr = 0;
+    uint32_t failures = 0;  // failed requests in a row
     auto finish_bslot = [&](uint32_t s, const char* reason) {
+        if (std::strncmp(reason, "error", 5) != 0) failures = 0;
         auto& bs = bslots[s];
         if (!bs.active) return;
         double gen_s = 0.0;
@@ -440,7 +442,9 @@ int serve_loop(const ps5lm::qwen4::EngineOpts& opt, uint32_t mtp_k, double mtp_g
         else if (eng.slots[s].pos + 1u >= eng.slot_ctx) finish_bslot(s, "context");
     };
 
-    while (read_line(line)) {
+    bool replied = false;
+    while (read_line(line)) try {
+        replied = false;
         while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
         if (line.empty() || line == "X") continue;
         if (line == "Q") break;
@@ -927,6 +931,8 @@ int serve_loop(const ps5lm::qwen4::EngineOpts& opt, uint32_t mtp_k, double mtp_g
                         ids.size(), reuse, gen, pf_s, gen_s, reason.c_str(), (unsigned long long)h_hits, (unsigned long long)h_miss, (unsigned long long)h_l2, tps, gpu_ms);
         }
         std::fflush(stdout);
+        replied = true;
+        failures = 0;
         vis_queue.clear();
         if (cancelled && use_vis_arr && seq.size() < ids.size()) {  // rope_delta counts images that were never fed: do not reuse this state
             eng.reset();
@@ -939,6 +945,34 @@ int serve_loop(const ps5lm::qwen4::EngineOpts& opt, uint32_t mtp_k, double mtp_g
             eng.session_save(sess_bound, seq);
             if (sess_bound >= 0) sess_saved_len = seq.size();
         }
+    } catch (const std::exception& e) {
+        // The request fails, the engine goes on from an empty context. recover() throws if the GPU is gone: that ends the
+        // process, as before, and the server starts a new one.
+        std::fprintf(stderr, "[qwen4] request failed: %s\n", e.what());
+        std::string msg = std::string("error msg=") + e.what();
+        for (size_t i = 10; i < msg.size(); ++i) if (std::isspace(static_cast<unsigned char>(msg[i]))) msg[i] = '_';
+        eng.recover();
+        seq.clear();
+        vis_queue.clear();
+        seq_has_vis = false;
+        sess_bound = -1;
+        sess_saved_len = 0;
+        if (line[0] == 'B') {  // all slots share the KV pool: every active one fails, and the one being admitted
+            const size_t q = line.find("slot=");
+            const uint32_t adm = line.compare(0, 2, "B+") == 0 && q != std::string::npos ? uint32_t(std::atoi(line.c_str() + q + 5)) : 4u;
+            for (uint32_t s = 0; s < 4u; ++s) {
+                auto& bs = bslots[s];
+                if (s == adm && !bs.active) { bs.active = true; bs.t_gen0 = C::now(); }
+                finish_bslot(s, msg.c_str());
+                bs.seq.clear();
+            }
+            std::printf("BK 0\n");
+        } else {
+            for (auto& b : bslots) b.seq.clear();
+            if (line[0] == 'G' && !replied) std::printf("D prompt=0 reused=0 gen=0 reason=%s\n", msg.c_str());
+        }
+        std::fflush(stdout);
+        if (++failures >= 3) throw;  // it does not get better: a new process may
     }
     return 0;
 }

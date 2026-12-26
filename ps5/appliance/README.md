@@ -18,7 +18,7 @@ boots exactly as before** and AI mode is one kernel flag:
 
 ```
 sudo bash ps5/appliance/ps5lm-min.sh install     # from a repo checkout on the console, once
-sudo ps5lm-min cmdline                           # kho=off udmabuf.size_limit_mb=16384 swiotlb=4096 ... (once)
+sudo ps5lm-min cmdline                           # kho=off udmabuf.size_limit_mb=16384 ttm.pages_limit=4194304 amdgpu.gttsize=14336 ... (once)
 sudo ps5lm-min boot ai && sudo systemctl reboot  # AI appliance from now on (soft reboots)
 sudo ps5lm-min boot game && sudo systemctl reboot  # normal console again
 sudo ps5lm-min status                            # memory budget, boot mode, server state
@@ -29,8 +29,9 @@ back to game mode (and needs `ps5lm.ai=1` on the USB copy to come up in AI mode)
 power-cycle.
 
 Boot parameters in use (`ps5lm-min cmdline`): `kho=off` (KHO kept 1.5 GiB as CMA scratch the pinned slab cannot
-use), `udmabuf.size_limit_mb=16384`, `swiotlb=4096` (64 → 8 MiB bounce pool; peak use 0.5 MiB), `nowatchdog
-nmi_watchdog=0 init_on_alloc=0 init_on_free=0`, plus the console's own `ttm.pages_limit/page_pool_size=4194304
-amdgpu.gttsize=14336 mitigations=off preempt=full`. Not used, on purpose: `isolcpus`/`nohz_full` (the engine is one
+use), `udmabuf.size_limit_mb=16384`, `ttm.pages_limit=4194304 ttm.page_pool_size=4194304 amdgpu.gttsize=14336` (the GPU
+may address 14 GiB; `setup.sh doctor` and `preflight.sh` require them), `swiotlb=4096` (64 → 8 MiB bounce pool; peak use 0.5 MiB), `nowatchdog
+nmi_watchdog=0 init_on_alloc=0 init_on_free=0`, plus the console's own `mitigations=off
+preempt=full`. Not used, on purpose: `isolcpus`/`nohz_full` (the engine is one
 host thread + io_uring; nothing to isolate from), 1 GiB hugepages (the engine reserves 2 MiB hugetlb pages itself and
 returns them at exit), APST off (unmeasured on the SN810).

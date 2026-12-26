@@ -400,6 +400,19 @@ public:
         std::memset(ple_conv_ring[0].map, 0, ple_conv_ring[0].size);
     }
 
+    // After an exception in a pass: nothing of it may reach the next request. Throws if the GPU itself failed.
+    void recover() {
+        vk::check(vkDeviceWaitIdle(ctx.dev), "vkDeviceWaitIdle");
+        vkResetFences(ctx.dev, 1, &fence);
+        vkResetCommandBuffer(cb, 0);
+        vk::Ctx::on_dispatch = nullptr;
+        vk::Ctx::on_dispatch_ctx = nullptr;
+        kv_cut = {};
+        pf_cut = false;
+        if (has_pooled_layers) hybrid_pool.abort();
+        reset();
+    }
+
     void print_prof() const {
         if (!opt.prof || prof_tokens == 0) return;
         std::vector<std::pair<std::string, std::pair<uint64_t, double>>> rows(prof_acc.begin(), prof_acc.end());
@@ -423,6 +436,16 @@ public:
         if (kv_spill.active) kv_spill.ensure_write_range(pos0, nb);
     }
     std::vector<uint32_t> spill_sel_local;
+
+    // A command buffer to keep: the caller stores it only if the recording did not throw.
+    template <class Rec>
+    VkCommandBuffer record_once(Rec&& record) {
+        VkCommandBuffer c = ctx.cmd();
+        vk::Ctx::begin(c, false);
+        record(c);
+        vk::Ctx::end(c);
+        return c;
+    }
 
     // Decode past the RAM window: every QSA layer has its own selection, so each pass stops between a layer's block
     // selection and its attention, loads what that layer selected, and goes on. Without evicted blocks there is no stop
@@ -480,10 +503,12 @@ public:
         KvSegs& g = kv_segs[key];
         kv_cut_begin(pos0, nb, &g);
         if (g.cbs.empty()) {
-            g.cbs.push_back(ctx.cmd());
-            vk::Ctx::begin(g.cbs[0], false);
-            record(g.cbs[0]);
-            vk::Ctx::end(g.cbs.back());
+            try {
+                g.cbs.push_back(ctx.cmd());
+                vk::Ctx::begin(g.cbs[0], false);
+                record(g.cbs[0]);
+                vk::Ctx::end(g.cbs.back());
+            } catch (...) { kv_segs.erase(key); throw; }
         }
         for (size_t i = 0; i < g.cbs.size(); ++i) {
             ctx.submit(g.cbs[i], fence);
@@ -686,12 +711,7 @@ public:
         const bool cut = kv_spill.has_spilled() && opt.sparse_idx;
         if (!do_prof && !cut) {
             auto& slot = need_logits ? cb_full[state_idx] : cb_nolog[state_idx];
-            if (slot == VK_NULL_HANDLE) {
-                slot = ctx.cmd();
-                vk::Ctx::begin(slot, false);
-                record_step_cb(slot, state_idx, need_logits);
-                vk::Ctx::end(slot);
-            }
+            if (slot == VK_NULL_HANDLE) slot = record_once([&](VkCommandBuffer c) { record_step_cb(c, state_idx, need_logits); });
             run_cb = slot;
         }
         if (do_prof) {
@@ -1101,12 +1121,7 @@ public:
             const uint32_t kind = !need_logits ? 0u : (from_trunk ? 4u : 8u);
             run_kv_segs(64u + kind + (kind == 8u ? 0u : hs), mtp_pos, 1, [&](VkCommandBuffer c) { record_mtp_cb(c, src_hyper, need_logits); });
         } else {
-            if (*cbp == VK_NULL_HANDLE) {
-                *cbp = ctx.cmd();
-                vk::Ctx::begin(*cbp, false);
-                record_mtp_cb(*cbp, src_hyper, need_logits);
-                vk::Ctx::end(*cbp);
-            }
+            if (*cbp == VK_NULL_HANDLE) *cbp = record_once([&](VkCommandBuffer c) { record_mtp_cb(c, src_hyper, need_logits); });
             ctx.submit(*cbp, fence);
             ctx.wait_spin(fence);
         }
@@ -1354,12 +1369,7 @@ public:
         }
 
         auto& slot = need_logits ? cb_ver_log[state_idx][nb - 2] : cb_ver_nolog[state_idx][nb - 2];
-        if (slot == VK_NULL_HANDLE) {
-            slot = ctx.cmd();
-            vk::Ctx::begin(slot, false);
-            record_verify_cb(slot, state_idx, nb, need_logits);
-            vk::Ctx::end(slot);
-        }
+        if (slot == VK_NULL_HANDLE) slot = record_once([&](VkCommandBuffer c) { record_verify_cb(c, state_idx, nb, need_logits); });
 
         auto tw0 = std::chrono::steady_clock::now();
         ctx.submit(slot, fence);
@@ -1434,12 +1444,7 @@ public:
         const bool can_cache = (!pf_cut && !do_prof && !need_logits && nb == pf_max_nb && (mtp_count == 0 || mtp_count == pf_max_nb));
         if (can_cache) {
             auto& slot = (mtp_count > 0) ? cb_pf_full_mtp[state_idx] : cb_pf_full[state_idx];
-            if (slot == VK_NULL_HANDLE) {
-                slot = ctx.cmd();
-                vk::Ctx::begin(slot, false);
-                record_prefill_cb(slot, state_idx, nb, false, mtp_count, pf.dense_ents_full);
-                vk::Ctx::end(slot);
-            }
+            if (slot == VK_NULL_HANDLE) slot = record_once([&](VkCommandBuffer c) { record_prefill_cb(c, state_idx, nb, false, mtp_count, pf.dense_ents_full); });
             run_cb = slot;
         } else {
             run_cb = cb;
@@ -1708,12 +1713,7 @@ public:
 
         if (!has_pooled_layers && !kv_spill.has_spilled() && ascending && mask > 0u && mask < 16u) {
             auto& cached = need_logits ? cb_batch_log[mask] : cb_batch_nolog[mask];
-            if (cached == VK_NULL_HANDLE) {
-                cached = ctx.cmd();
-                vk::Ctx::begin(cached, false);
-                record_batch_cb(cached, slot_ids, nb, need_logits);
-                vk::Ctx::end(cached);
-            }
+            if (cached == VK_NULL_HANDLE) cached = record_once([&](VkCommandBuffer c) { record_batch_cb(c, slot_ids, nb, need_logits); });
             auto tw0 = std::chrono::steady_clock::now();
             ctx.submit(cached, fence);
             ctx.wait_spin(fence);
