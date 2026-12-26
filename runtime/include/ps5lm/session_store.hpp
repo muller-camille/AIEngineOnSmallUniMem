@@ -139,6 +139,16 @@ public:
         }
     }
 
+    // KV paging: the file holding the first `rows` rows of what the engine has in memory (the bound conversation), or rows = 0
+    std::string rows_file(const FlashEngine& e, uint64_t& rows) const {
+        rows = 0;
+        if (!on_ || bound_ < 0) return {};
+        const auto& s = ss_[size_t(bound_)];
+        const uint32_t p = e.pos();
+        while (rows < s.toks.size() && rows < p && int64_t(s.toks[rows]) == e.token_at(uint32_t(rows))) ++rows;
+        return s.dir + "/kv";
+    }
+
     // Engine state -> the bound conversation: rows written since its last save, the in-memory snapshots that are not on
     // the drive yet, and (live) the state at the current position. Returns seconds.
     double commit(FlashEngine& e, bool live) {

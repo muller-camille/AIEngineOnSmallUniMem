@@ -115,6 +115,8 @@ ps5lm_shader(sel_stat sel_stat.comp -DBITS=4)                          # S32 tie
 ps5lm_shader(carry carry.comp -DBITS=4)     # S20 layer-major prefill
 ps5lm_shader(gemm_q4 gemm_q4.comp -DBITS=4)  # S21 wide prefill
 ps5lm_shader(gemm_bf16 gemm_q4.comp "-DBITS=4;-DWBF16=1")
+ps5lm_shader(kv_want kv_want.comp -DBITS=4)   # KV paging (docs/KV-PAGING.md)
+ps5lm_shader(kv_fill kv_fill.comp -DBITS=4)
 ps5lm_shader(attn_prepw attn_prep.comp "-DBITS=4;-DWIDE=1")   # S21 wide attention
 ps5lm_shader(attn_prep_k16w attn_prep.comp "-DBITS=4;-DKV16=1;-DWIDE=1")
 ps5lm_shader(attn_prep_kq8w attn_prep.comp "-DBITS=4;-DKVQ=8;-DWIDE=1")

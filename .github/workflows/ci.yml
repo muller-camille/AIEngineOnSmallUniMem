@@ -32,12 +32,13 @@ jobs:
       - name: Toolchain
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates git cmake pkg-config ninja-build g++-14 liburing-dev libvulkan-dev glslc shellcheck
-      - name: Portable tests (slot cache, quant, trace replay)
+          apt-get install -y --no-install-recommends ca-certificates git cmake pkg-config ninja-build g++-14 liburing-dev libvulkan-dev mesa-vulkan-drivers glslc shellcheck
+      - name: Portable tests (slot cache, quant, trace replay, KV paging on the software Vulkan driver)
         run: |
           cmake -S runtime -B build/host -G Ninja -DCMAKE_CXX_COMPILER=g++-14 -DPS5LM_NATIVE=OFF -DPS5LM_BUILD_BENCH=OFF
-          cmake --build build/host --target trace_replay test_slot_cache test_quant
+          cmake --build build/host --target trace_replay test_slot_cache test_quant test_kv_pager test_kv_pager_gpu test_kv_paging_engine
           ctest --test-dir build/host --output-on-failure
+          build/host/test_kv_pager_gpu build/host/shaders && build/host/test_kv_paging_engine build/host/shaders   # ctest accepts a skip, this does not
       - name: Every shader variant compiles
         run: cmake --build build/host --target ps5lm_shaders
       - name: Engine compiles with the console flags (no GPU in CI; scripts/console/smoke.sh is the functional gate)

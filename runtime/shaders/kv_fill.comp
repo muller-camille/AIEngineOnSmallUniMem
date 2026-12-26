@@ -1,0 +1,82 @@
+#version 460
+// KV paging, pass 2 (docs/KV-PAGING.md): publish the misses of kv_want.comp, wait (BOUNDED, like gate.comp) until the host
+// has read them from the drive, copy the rows into the hot slots the host chose, then rewrite the T selection lists from
+// positions to cache rows. The attention kernels read the row a list entry names, so they need no change. One workgroup.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_realtime_clock : require
+layout(local_size_x = 1024) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RU { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer WU { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent volatile buffer CV { uint v[]; };
+layout(push_constant) uniform PC {
+    uint64_t hdr; uint64_t sel; uint64_t map; uint64_t stamp; uint64_t work; uint64_t box; uint64_t err; uint64_t kc; uint64_t vc;
+    uint sstr; uint T; uint layer; uint kw; uint vw; uint pad;   // kw / vw = words per block of the K / V cache
+} pc;
+const uint NONE = 0xFFFFFFFFu, ROWS = 512u;
+// box (GPU-uncached, host-visible): [0] request id, [1] misses, [2] host's answer (= the id), [64 ..] used bitmap,
+// [1024 ..] missing blocks, [3072 ..] slot per miss, [5120 ..] block evicted from it (host), [8192 ..] rows, K then V
+shared uint nmiss;
+shared bool ok;
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    RU H = RU(pc.hdr);
+    const uint cut = H.v[0];
+    if (cut == 0u) return;
+    WU M = WU(pc.map), W = WU(pc.work);
+    CV B = CV(pc.box);
+    if (tid == 0u) { nmiss = W.v[0]; ok = true; }
+    barrier();
+    const uint n = nmiss, id = H.v[1] * 16u + pc.layer;
+    if (n != 0u) {
+        for (uint i = tid; i < n; i += 1024u) B.v[1024u + i] = W.v[1024u + i];
+        if (tid < 512u) B.v[64u + tid] = W.v[64u + tid];
+        memoryBarrierBuffer();
+        barrier();
+        if (tid == 0u) {
+            B.v[1] = n;
+            memoryBarrierBuffer();
+            B.v[0] = id;
+            memoryBarrierBuffer();
+            CV E = CV(pc.err);
+            const uint64_t t0 = clockRealtimeEXT();
+            for (;;) {
+                if (E.v[0] != 0u) { ok = false; break; }
+                if (B.v[2] == id) break;
+                if (clockRealtimeEXT() - t0 > 200000000ul) { E.v[0] = 2u; ok = false; break; }   // 2 s at 100 MHz
+            }
+            memoryBarrierBuffer();
+        }
+        barrier();
+        if (ok) {
+            const uint bw = pc.kw + pc.vw;
+            WU K = WU(pc.kc), V = WU(pc.vc);
+            for (uint w = tid; w < n * bw; w += 1024u) {
+                const uint i = w / bw, j = w % bw, s = B.v[3072u + i], x = B.v[8192u + w];
+                if (j < pc.kw) K.v[s * pc.kw + j] = x; else V.v[s * pc.vw + j - pc.kw] = x;
+            }
+            for (uint i = tid; i < n; i += 1024u) { const uint o = B.v[5120u + i]; if (o != NONE) M.v[o] = NONE; }
+            memoryBarrierBuffer();
+            barrier();
+            for (uint i = tid; i < n; i += 1024u) {
+                const uint s = B.v[3072u + i];
+                M.v[W.v[1024u + i]] = s;
+                WU(pc.stamp).v[s] = H.v[1];
+            }
+        }
+    }
+    memoryBarrierBuffer();
+    barrier();
+    if (tid < 512u) W.v[64u + tid] = 0u;
+    if (tid == 0u) W.v[0] = 0u;
+    if (!ok) return;   // the host sees the error word after the fence and fails the request
+    for (uint e = tid; e < pc.T * ROWS; e += 1024u) {
+        WU S = WU(pc.sel + uint64_t(e / ROWS) * uint64_t(pc.sstr));
+        const uint o = 1u + 4u * (e % ROWS);
+        if (o + 3u > S.v[0]) continue;
+        const uint p = S.v[o];
+        if (p >= cut) continue;
+        const uint s = 4u * M.v[p >> 2];
+        S.v[o] = s; S.v[o + 1u] = s + 1u; S.v[o + 2u] = s + 2u; S.v[o + 3u] = s + 3u;
+    }
+}

@@ -65,8 +65,7 @@ selection before that layer's attention. The likely fix is the prefill's per-lay
 or the batch path's guard per layer whenever something has spilled. Both change GPU command recording and need the
 console: a needle test beyond `res_ctx` (`QWEN4_RES_CTX_CAP` makes the window small) should show the difference.
 
-## Not done: the 125B engine
+## The 125B engine
 
-`runtime/` keeps its whole KV in RAM. The tiering in [`KV-FOOTPRINT-RESEARCH.md`](KV-FOOTPRINT-RESEARCH.md) section 5 is
-the same idea as HKV's. HKV does not change that analysis: the missing parts (page defragmentation, a block-to-slot
-attention path) are engine work, and the estimated gain is 6-8% decode at 197k tokens and none below 64k.
+HKV's scheme (4-token blocks, a hot set in memory, the rest on the SSD) is built for `runtime/` as an option, `--kv-page`,
+without HKV's approximations: [`KV-PAGING.md`](KV-PAGING.md). Not yet run on the console.

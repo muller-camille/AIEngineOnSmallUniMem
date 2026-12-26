@@ -216,6 +216,7 @@ CI runs these, compiles every shader variant, and compiles the engine with the c
 | what still limits speed and how it could be fixed | [`docs/OPEN-ITEMS-100B.md`](docs/OPEN-ITEMS-100B.md) |
 | cache-aware routing: getting past the SSD's bandwidth | [`docs/CACHE-AWARE-ROUTING.md`](docs/CACHE-AWARE-ROUTING.md) |
 | conversations kept on the SSD | [`docs/PERSISTENT-CONTEXT.md`](docs/PERSISTENT-CONTEXT.md) |
+| KV paging: old K/V rows on the SSD during long replies (opt-in, not yet run on the console) | [`docs/KV-PAGING.md`](docs/KV-PAGING.md) |
 | KV cache size, from 19 KB to 7.7 KB per position | [`docs/KV-FOOTPRINT-RESEARCH.md`](docs/KV-FOOTPRINT-RESEARCH.md) |
 | long context (194k tokens) | [`docs/S33-LONG-CONTEXT.md`](docs/S33-LONG-CONTEXT.md) |
 | every device on the console and what it can add | [`docs/HARDWARE-DECONSTRUCTION.md`](docs/HARDWARE-DECONSTRUCTION.md) |

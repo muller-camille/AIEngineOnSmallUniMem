@@ -1,0 +1,31 @@
+#version 460
+// KV paging, pass 1 (docs/KV-PAGING.md): which selected blocks are not in memory? One workgroup per token column, after
+// idx_select. sel[0] = count (0 = dense), sel[1 + 4r ..] = the 4 positions of the r-th selected block (r < 512), then the
+// tail tokens, which are always in memory. Below `cut`, map[block] = hot slot or NONE. A hit marks its slot (stamp, used
+// bitmap); a miss goes on the list once, whichever column asks first. hdr = {cut, seq}; cut 0 = paging is off.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 512) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RU { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer WU { uint v[]; };
+layout(push_constant) uniform PC { uint64_t hdr; uint64_t sel; uint64_t map; uint64_t stamp; uint64_t work; uint sstr; uint pad; } pc;
+const uint NONE = 0xFFFFFFFFu, PEND = 0xFFFFFFFEu;
+// work: [0] = number of misses, [64 ..] = used bitmap (512 words), [1024 ..] = missing blocks
+void main() {
+    const uint cut = RU(pc.hdr).v[0];
+    if (cut == 0u) return;
+    RU S = RU(pc.sel + uint64_t(gl_WorkGroupID.x) * uint64_t(pc.sstr));
+    const uint r = gl_LocalInvocationID.x;
+    if (4u * r + 4u > S.v[0]) return;
+    const uint p = S.v[1u + 4u * r];
+    if (p >= cut) return;
+    const uint b = p >> 2;
+    WU M = WU(pc.map), W = WU(pc.work);
+    const uint s = M.v[b];
+    if (s < PEND) {
+        WU(pc.stamp).v[s] = RU(pc.hdr).v[1];
+        atomicOr(W.v[64u + (s >> 5)], 1u << (s & 31u));
+    } else if (atomicExchange(M.v[b], PEND) == NONE) {
+        W.v[1024u + atomicAdd(W.v[0], 1u)] = b;
+    }
+}
