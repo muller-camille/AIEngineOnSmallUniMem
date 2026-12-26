@@ -39,11 +39,11 @@ void main() {
             B.v[0] = id;
             memoryBarrierBuffer();
             CV E = CV(pc.err);
-            const uint64_t t0 = clockRealtimeEXT();
+            const uint t0 = uint(clockRealtimeEXT());   // low half: lavapipe's clock wraps at 32 bits
             for (;;) {
                 if (E.v[0] != 0u) { ok = false; break; }
                 if (B.v[2] == id) break;
-                if (clockRealtimeEXT() - t0 > uint64_t(H.v[2])) { E.v[0] = 2u; ok = false; break; }   // 2 s in ticks of this clock
+                if (uint(clockRealtimeEXT()) - t0 > H.v[2]) { E.v[0] = 2u; ok = false; break; }   // 2 s in ticks of this clock
             }
             memoryBarrierBuffer();
         }
