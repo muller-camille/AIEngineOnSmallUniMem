@@ -49,6 +49,7 @@ int main(int argc, char** argv) {
     auto hdr = c.create(4096), sel = c.create(uint64_t(4) * SEL * 4), map = c.create(uint64_t(LY) * (N / 4) * 4), stamp = c.create(uint64_t(LY) * (HOT / 4) * 4);
     auto work = c.create(16384), box = c.create(PagerHost::box_bytes(KW * 16, VW * 16));
     for (auto* b : {&hdr, &stamp, &work, &box}) std::memset(b->map, 0, b->size);
+    hdr.as<uint32_t>()[2] = PagerHost::wait_ticks(c.props.limits.timestampPeriod);
     for (uint32_t a = 0; a < LY; ++a)
         for (uint32_t b = 0; b < N / 4; ++b) map.as<uint32_t>()[a * (N / 4) + b] = b < HOT / 4 ? b : kPgNone;
     PagerHost ph;

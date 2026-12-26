@@ -2,7 +2,7 @@
 // KV paging, pass 1 (docs/KV-PAGING.md): which selected blocks are not in memory? One workgroup per token column, after
 // idx_select. sel[0] = count (0 = dense), sel[1 + 4r ..] = the 4 positions of the r-th selected block (r < 512), then the
 // tail tokens, which are always in memory. Below `cut`, map[block] = hot slot or NONE. A hit marks its slot (stamp, used
-// bitmap); a miss goes on the list once, whichever column asks first. hdr = {cut, seq}; cut 0 = paging is off.
+// bitmap); a miss goes on the list once, whichever column asks first. hdr = {cut, seq, wait limit in ticks}; cut 0 = paging is off.
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 layout(local_size_x = 512) in;

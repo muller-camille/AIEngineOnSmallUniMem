@@ -43,7 +43,7 @@ void main() {
             for (;;) {
                 if (E.v[0] != 0u) { ok = false; break; }
                 if (B.v[2] == id) break;
-                if (clockRealtimeEXT() - t0 > 200000000ul) { E.v[0] = 2u; ok = false; break; }   // 2 s at 100 MHz
+                if (clockRealtimeEXT() - t0 > uint64_t(H.v[2])) { E.v[0] = 2u; ok = false; break; }   // 2 s in ticks of this clock
             }
             memoryBarrierBuffer();
         }

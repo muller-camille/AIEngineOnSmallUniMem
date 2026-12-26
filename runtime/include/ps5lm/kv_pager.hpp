@@ -186,6 +186,8 @@ public:
     static constexpr uint32_t kMaxSlots = 16384;  // the used bitmap
     static constexpr uint32_t kMinSlots = kMaxMiss + 1024;
     using FileOff = std::function<uint64_t(uint32_t layer, bool v, uint32_t block)>;
+    // hdr word 2: how long kv_fill waits, 2 s in shader clock ticks (ns_per_tick = timestampPeriod: 10 on the PS5, 1 on lavapipe)
+    static uint32_t wait_ticks(float ns_per_tick) { return uint32_t(std::min(4e9, 2e9 / std::max(0.5, double(ns_per_tick)))); }
     static uint64_t box_bytes(uint32_t kb, uint32_t vb) { return kData * 4ull + uint64_t(kMaxMiss) * (kb + vb); }
 
     // kb / vb = bytes per block of the K / V cache; stamps = layers x slots words

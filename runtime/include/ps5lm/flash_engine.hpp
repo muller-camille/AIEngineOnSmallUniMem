@@ -3242,6 +3242,7 @@ private:
         kvp_box_ = box;
         std::memset(kvp_work_.map, 0, kvp_work_.size);
         std::memset(kvp_hdr_.map, 0, kvp_hdr_.size);
+        kvp_hdr_.as<uint32_t>()[2] = PagerHost::wait_ticks(ctx_.props.limits.timestampPeriod);
         std::memset(kvp_box_.map, 0, PagerHost::kData * 4);
         pKvw_ = ctx_.pipeline(o_.shader_dir + "/kv_want.spv", sizeof(PcKvWant), 0);
         pKvf_ = ctx_.pipeline(o_.shader_dir + "/kv_fill.spv", sizeof(PcKvFill), 0);

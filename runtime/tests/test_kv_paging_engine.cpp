@@ -179,6 +179,7 @@ struct KvPagingTest {
                 vk::Ctx::end(cb);
                 e.kvp_next_pass();
                 e.ctx_.submit(cb, e.fence_);
+                if (!it && l == 3) ::usleep(400000);  // a slow drive: well inside the 2 s limit, whatever the clock's unit
                 while (vkGetFenceStatus(e.ctx_.dev, e.fence_) == VK_NOT_READY) e.service();
                 vkResetFences(e.ctx_.dev, 1, &e.fence_);
                 CHECK(*e.ctlw(FlashEngine::kCtlErr) == 0);
