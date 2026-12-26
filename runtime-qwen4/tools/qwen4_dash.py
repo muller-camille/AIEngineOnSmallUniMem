@@ -18,8 +18,8 @@ temperature (k10temp: CPU and GPU share the die), the NVMe temperature, memory, 
 (= the expert stream). The PS5's amdgpu has no busy/power/clock telemetry, so those NVIDIA cards were replaced.
 Serves the monitor + chat at /, raw JSON at /api/stats.
 
-The only change it makes to requests: reasoning_effort values the Qwen3.8 chat template rejects (it accepts only
-xhigh, medium, low) are mapped onto ones it accepts, and "none" turns thinking off. See normalize_effort().
+The only change it makes to requests: a reasoning_effort the server would refuse is replaced by one it knows (the
+server maps the others onto its model's template itself). See normalize_effort().
 
 Single file, Python standard library only. On the console (ps5lm-dash.service runs this):
   python3 ps5lm_dash.py --listen-host 0.0.0.0 --listen-port 8080 --upstream http://127.0.0.1:8081 \
@@ -70,7 +70,8 @@ HW = {}
 STATIC = {}
 UPSTREAM = {"ok": False, "model": None, "ctx": None}
 ENGINE = {}                               # parsed from vLLM's /metrics
-EFFORT_MAP = {"none": "off", "max": "xhigh", "maximum": "xhigh", "medium": "high", "minimal": "low", "min": "low"}   # Qwen4 template: off | low | high | xhigh
+SERVER_EFFORTS = {"none", "off", "disabled", "false", "no", "max", "maximum", "xhigh", "high", "medium", "default", "normal",
+                  "low", "minimal", "min"}   # what every server behind this dash (qwen4, glm, ps5lm) maps itself
 LAST_VIEW = [0.0]                         # when a browser last polled; sampling slows down when nobody watches
 ARGS = None
 
@@ -272,22 +273,14 @@ def check_metrics():
 
 
 def normalize_effort(req):
-    """Map reasoning_effort onto what the GLM template accepts (low | high | max). Returns True if changed."""
+    """reasoning_effort: values the server maps itself pass unchanged, unknown ones become low. Returns True if changed."""
     effort = req.get("reasoning_effort")
     if not isinstance(effort, str):
         return False
-    e = effort.lower()
-    kwargs = req.get("chat_template_kwargs")
-    kwargs = dict(kwargs) if isinstance(kwargs, dict) else {}
-    if e == "none":   # GLM always thinks: the shortest effort
-        req["reasoning_effort"] = "low"
-        return True
-    if e in ("max", "high", "low"):
-        if e == effort:
-            return False
-        req["reasoning_effort"] = e
-        return True
-    req["reasoning_effort"] = EFFORT_MAP.get(e, "max")
+    e = effort.strip().lower()
+    if e in SERVER_EFFORTS:
+        return False
+    req["reasoning_effort"] = "off" if e == "0" else "low"
     return True
 
 

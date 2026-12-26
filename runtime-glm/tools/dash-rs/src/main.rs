@@ -491,19 +491,15 @@ fn contains(h: &[u8], n: &[u8]) -> bool {
     h.windows(n.len()).any(|w| w == n)
 }
 
-/// normalize_effort(): GLM's template accepts low | high | max. Returns true if the request changed.
+/// normalize_effort(): values the server maps itself pass unchanged, unknown ones become max. Returns true if the request changed.
 fn normalize_effort(req: &mut Map<String, Value>) -> bool {
     let Some(Value::String(effort)) = req.get("reasoning_effort") else { return false };
-    let e = effort.to_lowercase();
+    let e = effort.trim().to_lowercase();
     let out = match e.as_str() {
-        "none" => "low", // GLM always thinks: the shortest effort
-        "max" | "high" | "low" => {
-            if &e == effort { return false; }
-            match e.as_str() { "max" => "max", "high" => "high", _ => "low" }
-        }
-        "xhigh" | "maximum" => "max",
-        "medium" => "high",
-        "minimal" | "min" => "low",
+        // the server maps these onto its model's template itself
+        "none" | "off" | "disabled" | "false" | "no" | "max" | "maximum" | "xhigh" | "high" | "medium" | "default" | "normal"
+        | "low" | "minimal" | "min" => return false,
+        "0" => "off",
         _ => "max",
     };
     req.insert("reasoning_effort".into(), Value::from(out));
@@ -1138,9 +1134,9 @@ mod tests {
 
     #[test]
     fn effort_matches_python() {
-        let cases = [("none", Some("low")), ("low", None), ("high", None), ("max", None), ("HIGH", Some("high")),
-                     ("xhigh", Some("max")), ("maximum", Some("max")), ("medium", Some("high")), ("minimal", Some("low")),
-                     ("min", Some("low")), ("default", Some("max")), ("weird", Some("max"))];
+        let cases = [("none", None), ("off", None), ("disabled", None), ("low", None), ("high", None), ("xhigh", None),
+                     ("max", None), ("HIGH", None), ("medium", None), ("minimal", None), ("default", None),
+                     ("0", Some("off")), ("weird", Some("max"))];
         for (e, want) in cases {
             let mut m = Map::new();
             m.insert("reasoning_effort".into(), Value::from(e));

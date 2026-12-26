@@ -23,28 +23,15 @@ pub fn channel(path: &str) -> Option<u16> {
     None
 }
 
-/// GLM template accepts low | high | max ("none" = the shortest effort). Returns true when changed.
+/// Values glm_server maps itself pass unchanged, unknown ones become max. Returns true when changed.
 pub fn normalize_effort(j: &mut serde_json::Value) -> bool {
-    let nope = serde_json::Value::Null;
-    let effort = j.get("reasoning_effort").cloned().unwrap_or(nope);
-    let kwargs = j.get("chat_template_kwargs").cloned().unwrap_or(nope);
-    let mut kw = kwargs.clone();
-    let e = effort.as_str().unwrap_or("").to_lower();
+    let e = j.get("reasoning_effort").and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase();
     if e.is_empty() { return false }
-    if e == "none" {
-        // GLM always thinks: "none" is the shortest effort, not an off switch
-        j.remove("reasoning_effort");
-        if kw.is_object() { kw["enable_thinking"] = serde_json::Value::from(false) }
-        else { kw = serde_json::json!({"enable_thinking": false}) }
-        j["chat_template_kwargs"] = kw;
-        return true;
-    }
-    if e == "max" || e == "high" || e == "low" {
-        return false;
-    }
     let mapped = match e.as_str() {
-        "xhigh" | "maximum" | "default" => "max",
-        "medium" | "minimal" | "min" => "minimal",
+        // the server maps these onto its model's template itself
+        "none" | "off" | "disabled" | "false" | "no" | "max" | "maximum" | "xhigh" | "high" | "medium" | "default" | "normal"
+        | "low" | "minimal" | "min" => return false,
+        "0" => "off",
         _ => "max",
     };
     j["reasoning_effort"] = serde_json::Value::from(mapped);

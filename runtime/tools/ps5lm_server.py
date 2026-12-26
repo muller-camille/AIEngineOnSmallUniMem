@@ -15,9 +15,11 @@ import array
 import ctypes
 import bisect
 import json
+import math
 import os
 import re
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -34,8 +36,16 @@ MAX_BODY = 64 << 20
 
 
 # ----------------------------------------------------------------------------- engine process
+class EngineDead(RuntimeError):
+    pass
+
+
 class Engine:
+    EXIT_DELAY = 2.0   # seconds between the engine's death and ours: active and queued requests get their error first
+
     def __init__(self, a):
+        self.dead = self.closing = False   # closing = intentional shutdown (exit code 0)
+        self.dead_lock = threading.Lock()
         cmd = ["sudo", a.bin, "--serve", "--model", a.model, "--shaders", a.shaders, "--bits", str(a.bits),
                "--pool-gib", str(a.pool_gib), "--predict", str(a.predict), "--max-ctx", str(a.max_ctx),
                "--snapshots", str(a.snapshots), "--residency", a.residency]
@@ -58,9 +68,33 @@ class Engine:
         self.last = {}
         self.totals = {"requests": 0, "prompt_tokens": 0, "reused_tokens": 0, "gen_tokens": 0, "gen_s": 0.0, "prefill_s": 0.0}
 
+    def _died(self):
+        """The engine is gone and this process cannot restart it: every request fails from here on, /health answers 503, and
+        the server exits non-zero so that a supervisor (systemd Restart=on-failure) brings both back."""
+        with self.dead_lock:
+            if not self.dead:
+                self.dead = True
+                print("engine exited: failing all requests, then stopping the server", flush=True)
+                threading.Timer(self.EXIT_DELAY, lambda: self.closing or os._exit(1)).start()
+        return EngineDead("engine exited; the server is stopping")
+
+    def alive(self):
+        if self.p.poll() is not None:
+            self._died()
+        return not self.dead
+
     def _send(self, line):
-        self.p.stdin.write(line + "\n")
-        self.p.stdin.flush()
+        try:
+            self.p.stdin.write(line + "\n")
+            self.p.stdin.flush()
+        except (OSError, ValueError):
+            raise self._died() from None
+
+    def _readline(self):
+        line = self.p.stdout.readline()
+        if not line:
+            raise self._died()
+        return line
 
     def generate(self, ids, max_new, sp, snaps, cancelled, on_progress=None):
         """Yields token ids; the final stats dict is stored in self.last. Caller must hold self.lock.
@@ -73,9 +107,9 @@ class Engine:
         self._send(req)
         sent_cancel = False
         while True:
-            parts = self.p.stdout.readline().split()
+            parts = self._readline().split()
             if not parts:
-                raise RuntimeError("engine exited")
+                continue
             if parts[0] == "T":
                 if cancelled() and not sent_cancel:
                     self._send("X")
@@ -102,7 +136,7 @@ class Engine:
     def command(self, line):
         with self.lock:
             self._send(line)
-            return self.p.stdout.readline().strip()
+            return self._readline().strip()
 
     def command_nowait(self, line):
         """S18: the engine's answer, or the previous one while a generation holds the engine."""
@@ -110,9 +144,9 @@ class Engine:
             return self.last_info
         try:
             self._send(line)
-            self.last_info = self.p.stdout.readline().strip()
+            self.last_info = self._readline().strip()
             return self.last_info
-        except (BrokenPipeError, OSError):
+        except EngineDead:
             return self.last_info
         finally:
             self.lock.release()
@@ -407,7 +441,8 @@ def splice(msgs, tools, kw, text):
         m = msgs[n]
         if m.get("role") != "assistant" or (m.get("content") or "").strip() != c["content"]:
             continue
-        if [((tc.get("function") or tc).get("name")) for tc in (m.get("tool_calls") or [])] != c["calls"]:
+        fns = [tc.get("function") or tc for tc in (m.get("tool_calls") or [])]
+        if [[f.get("name"), f.get("arguments") or {}] for f in fns] != c["calls"]:   # an edited call is not what was generated
             continue
         try:
             upto = State.tmpl.render(messages=msgs[: n + 1], tools=tools or None, add_generation_prompt=False, **kw)
@@ -430,7 +465,7 @@ def remember_turn(text, ids, gen, n_msgs, content, calls, cut=False):
         return
     # ids as 4-byte arrays (a list of 120k Python ints is 4 MB; eight turns of a long conversation were 70 MB)
     turn = {"text": text, "ids": array.array("i", ids), "gen": array.array("i", gen), "n": n_msgs, "content": content.strip(),
-            "calls": [c["name"] for c in calls]}
+            "calls": [[c["name"], c["arguments"]] for c in calls]}
     with State.turns_lock:
         State.turns.append(turn)
         del State.turns[:-8]
@@ -490,9 +525,31 @@ class Decoder:
 
 
 def sampling(body):
-    sp = {k: body.get(k) for k in ("temperature", "top_p", "top_k", "min_p", "repetition_penalty", "presence_penalty",
-                                     "frequency_penalty", "seed")}
-    return sp
+    """Validated + clamped (same limits as qwen4_server): the engine parses these with stof / stoi and dies on anything else.
+    None = not given (the engine line's default)."""
+    def num(k, lo, hi, conv=float):
+        v = body.get(k)
+        if v is None:
+            return None
+        try:
+            v = conv(v)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(f"invalid {k}: {v!r}")
+        if conv is float and not math.isfinite(v):
+            raise ValueError(f"{k} must be finite")
+        return max(lo, min(hi, v))
+
+    return {"temperature": num("temperature", 0.0, 4.0), "top_p": num("top_p", 1e-4, 1.0), "top_k": num("top_k", 0, 1000, int),
+            "min_p": num("min_p", 0.0, 1.0), "repetition_penalty": num("repetition_penalty", 0.1, 4.0),
+            "presence_penalty": num("presence_penalty", -2.0, 2.0), "frequency_penalty": num("frequency_penalty", -2.0, 2.0),
+            "seed": num("seed", 0, 2**31 - 1, int)}
+
+
+def stop_strings(v):
+    v = [v] if isinstance(v, str) else v or []
+    if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+        raise ValueError("stop must be a string or a list of strings")
+    return v
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -510,6 +567,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b)
 
     def _sse_start(self):
+        self.started = True
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
@@ -524,8 +582,17 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(f"data: {data if isinstance(data, str) else json.dumps(data)}\n\n".encode())
             self.wfile.flush()
             return True
-        except (BrokenPipeError, ConnectionResetError):
+        except OSError:   # reset, broken pipe, or a client that vanished without either (ETIMEDOUT)
             return False
+
+    def _client_left(self):
+        """The client closed a request that has no stream to fail on. MSG_PEEK: a pipelined request stays in the socket."""
+        try:
+            return self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+        except (BlockingIOError, InterruptedError):
+            return False
+        except OSError:
+            return True
 
     def do_OPTIONS(self):
         self.send_response(204)
@@ -536,7 +603,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_HEAD(self):
         if self.path in ("/health", "/v1/models", "/metrics"):
-            self.send_response(200)
+            self.send_response(200 if self.path != "/health" or State.engine.alive() else 503)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             return
@@ -556,6 +623,8 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(page)
             return
         if self.path == "/health":
+            if not State.engine.alive():
+                return self._json(503, {"status": "error", "error": "engine exited"})
             return self._json(200, {"status": "ok", "model": MODEL_NAME, **State.engine.info})
         if self.path == "/v1/models":
             return self._json(200, {"object": "list", "data": [{"id": MODEL_NAME, "object": "model", "owned_by": "ps5lm"}]})
@@ -579,6 +648,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": "body must be a JSON object"})
         except Exception:
             return self._json(400, {"error": "bad json"})
+        self.started = False
         try:
             if self.path == "/v1/chat/completions":
                 return self.chat(body, anthropic=False)
@@ -586,8 +656,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self.chat(body, anthropic=True)
             if self.path == "/v1/completions":
                 return self.completion(body)
-        except ValueError as e:
-            return self._json(400, {"error": str(e)})
+        except (BrokenPipeError, ConnectionResetError):   # the client left before its answer
+            self.close_connection = True
+            return
+        except Exception as e:
+            bad = isinstance(e, (ValueError, KeyError, TypeError, AttributeError))
+            msg = str(e) if isinstance(e, (ValueError, EngineDead)) else f"{type(e).__name__}: {e}"
+            if self.started:
+                self._sse({"type": "error", "error": {"type": "invalid_request_error" if bad else "api_error", "message": msg}}, "error")
+                return
+            return self._json(400 if bad else 503 if isinstance(e, EngineDead) else 500, {"error": msg})
         finally:
             del body
             trim_heap()
@@ -611,10 +689,14 @@ class Handler(BaseHTTPRequestHandler):
 
         def push(d):
             nonlocal text, held, finish
+            sent = len(text) - len(held)
             text += d
             hit = next((s for s in stops if s and s in text), None)
             if hit:
                 text = text[: text.find(hit)]
+                if text[sent:]:   # the answer up to the stop string: held back, or decoded together with it
+                    on_delta(text[sent:])
+                held = ""
                 finish = "stop"
                 cancel[0] = True  # cancels the engine at the next token
                 return False
@@ -629,30 +711,42 @@ class Handler(BaseHTTPRequestHandler):
             if on_progress and on_progress(done, total) is False:
                 gone[0] = cancel[0] = True
 
+        def cancelled():
+            if not cancel[0] and not self.started and self._client_left():
+                gone[0] = cancel[0] = True
+            return cancel[0]
+
         with State.engine.lock:
             cur, cur_snaps, left, in_think = ids, snaps, max_new, think
             while True:
                 done, forced, seg = False, False, []
                 # Always drain the generator to the engine's "D" line (keeps the stdin/stdout protocol in sync).
-                for t in State.engine.generate(cur, left, sp, cur_snaps, lambda: cancel[0], _on_prog):
-                    seg.append(t)
-                    if done:
-                        continue
-                    if t in STOP_IDS:
-                        finish = "stop"
-                        done = True
-                        continue
-                    if in_think:
-                        n_think += 1
-                    d = dec.add(t)
-                    if d and not push(d):
-                        done = True
-                        continue
-                    if in_think and "</think>" in dec.text:
-                        in_think = False
-                    if in_think and budget and n_think >= budget and not cancel[0]:
-                        forced = cancel[0] = True  # thinking budget spent: stop, then force the end of thinking
-                        done = True
+                gen = State.engine.generate(cur, left, sp, cur_snaps, cancelled, _on_prog)
+                try:
+                    for t in gen:
+                        seg.append(t)
+                        if done:
+                            continue
+                        if t in STOP_IDS:
+                            finish = "stop"
+                            done = True
+                            continue
+                        if in_think:
+                            n_think += 1
+                        d = dec.add(t)
+                        if d and not push(d):
+                            done = True
+                            continue
+                        if in_think and "</think>" in dec.text:
+                            in_think = False
+                        if in_think and budget and n_think >= budget and not cancel[0]:
+                            forced = cancel[0] = True  # thinking budget spent: stop, then force the end of thinking
+                            done = True
+                except Exception:   # nobody may leave with the engine's answer half read: the next request would get the rest
+                    cancel[0] = True
+                    for _ in gen:
+                        pass
+                    raise
                 st = dict(State.engine.last)
                 first = first or st
                 gen_ids += seg
@@ -672,7 +766,7 @@ class Handler(BaseHTTPRequestHandler):
                 left -= len(f_ids)
                 cur_snaps = []
                 budget_hit = True
-        if held and finish != "stop":
+        if held:
             on_delta(held)
         if st.get("reason") == "cancel" and finish != "stop":
             finish = "cancelled"
@@ -706,8 +800,7 @@ class Handler(BaseHTTPRequestHandler):
         if budget:
             reserve = min(256, max_new // 2)
             budget = min(budget, max(max_new - reserve, 1))  # leave room for the answer after a forced end of thinking
-        stops = body.get("stop") or body.get("stop_sequences") or []
-        stops = [stops] if isinstance(stops, str) else stops
+        stops = stop_strings(body.get("stop") or body.get("stop_sequences"))
         stream = bool(body.get("stream"))
         rid = ("msg_" if anthropic else "chatcmpl-") + uuid.uuid4().hex[:24]
         created = int(time.time())
@@ -799,7 +892,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(f": prefill {done}/{total}\n\n".encode())
                     self.wfile.flush()
                     return True
-                except (BrokenPipeError, ConnectionResetError, OSError):
+                except OSError:
                     return False
 
         def on_delta(d):
@@ -890,20 +983,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def completion(self, body):
         prompt = body.get("prompt", "")
-        ids = State.tok.encode(prompt if isinstance(prompt, str) else prompt[0], add_special_tokens=False).ids
-        stops = body.get("stop") or []
-        stops = [stops] if isinstance(stops, str) else stops
+        if isinstance(prompt, list):
+            prompt = prompt[0] if prompt else ""
+        if not isinstance(prompt, str) or not prompt:
+            raise ValueError("prompt must be a non-empty string")
+        ids = State.tok.encode(prompt, add_special_tokens=False).ids
+        room = int(State.engine.info.get("max_ctx", 2048)) - len(ids) - 1
+        if room < 1:
+            raise ValueError(f"prompt is {len(ids)} tokens; the context is {State.engine.info.get('max_ctx')}")
+        max_new = min(int(body.get("max_tokens") or State.default_max), room)
+        sp = sampling(body)
+        stops = stop_strings(body.get("stop"))
         stream = bool(body.get("stream"))
         rid = "cmpl-" + uuid.uuid4().hex[:24]
         if stream:
             self._sse_start()
         on_delta = (lambda d: self._sse({"id": rid, "object": "text_completion", "model": MODEL_NAME,
                                          "choices": [{"index": 0, "text": d, "finish_reason": None}]})) if stream else (lambda d: True)
-        room = int(State.engine.info.get("max_ctx", 2048)) - len(ids) - 1
-        if room < 1:
-            raise ValueError(f"prompt is {len(ids)} tokens; the context is {State.engine.info.get('max_ctx')}")
-        max_new = min(int(body.get("max_tokens") or State.default_max), room)
-        text, finish, st, _ = self.run(ids, [len(ids)], max_new, sampling(body), stops, on_delta)
+        text, finish, st, _ = self.run(ids, [len(ids)], max_new, sp, stops, on_delta)
         usage = {"prompt_tokens": len(ids), "completion_tokens": int(st.get("gen", 0))}
         if stream:
             self._sse({"id": rid, "object": "text_completion", "model": MODEL_NAME,
@@ -960,6 +1057,7 @@ def main():
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
 
     def _term(signum, frame):  # SIGTERM (systemd stop, kill) -> clean shutdown; background jobs ignore SIGINT
+        State.engine.closing = True
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, _term)
@@ -968,6 +1066,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        State.engine.closing = True
         try:
             State.engine._send("Q")
             State.engine.p.wait(timeout=30)

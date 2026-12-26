@@ -57,6 +57,8 @@ RUNTIME_MASK=(systemd-homed.service systemd-coredumpd.service systemd-networkd.s
 
 need_root() { [ "$(id -u)" = 0 ] || { echo "run as root (sudo $0 $*)"; exit 1; }; }
 log() { printf '%s\n' "$*"; }
+# add to one of the lists `off` restores from. A second `on` (nothing left to stop) must not empty them
+remember() { grep -qxF "$2" "$STATE/$1" 2>/dev/null || echo "$2" >> "$STATE/$1"; }
 uctl() { systemctl --machine="${USER_NAME}@" --user "$@" 2>/dev/null; }
 
 kib() { awk -v k="$1:" '$1==k{print $2}' /proc/meminfo; }
@@ -100,12 +102,11 @@ cmd_on() {
     local before; before=$(kib MemAvailable)
 
     # 1. the display session first (tty1 autologin respawns gamescope + Steam unless getty@tty1 is stopped)
-    : > "$STATE/units"
     # two passes, sockets first: socket activation (networkd, coredump, homed via userdbd) restarts a stopped service
     for pass in 1 2; do
         for u in $(printf '%s\n' "${SYSTEM_UNITS[@]}" | grep '\.socket$') $(printf '%s\n' "${SYSTEM_UNITS[@]}" | grep -v '\.socket$'); do
             if systemctl is-active -q "$u" 2>/dev/null; then
-                grep -qx "$u" "$STATE/units" || echo "$u" >> "$STATE/units"
+                remember units "$u"
                 systemctl stop "$u" 2>/dev/null
             fi
         done
@@ -114,27 +115,24 @@ cmd_on() {
     sleep 1
     for p in "${SESSION_PROCS[@]}"; do pkill -9 -x "$p" 2>/dev/null; done
 
-    : > "$STATE/masked"
     for u in "${RUNTIME_MASK[@]}"; do
-        systemctl mask --runtime "$u" >/dev/null 2>&1 && echo "$u" >> "$STATE/masked"
+        systemctl mask --runtime "$u" >/dev/null 2>&1 && remember masked "$u"
         systemctl stop "$u" 2>/dev/null
     done
 
     # 2. user-session services of the console user (audio, portals, ydotool)
-    : > "$STATE/user_units"
     for u in "${USER_UNITS[@]}"; do
-        if uctl is-active -q "$u"; then echo "$u" >> "$STATE/user_units"; uctl stop "$u"; fi
+        if uctl is-active -q "$u"; then remember user_units "$u"; uctl stop "$u"; fi
     done
 
     # 3. kernel modules nobody uses during inference (bluetooth, audio, KVM, joystick)
-    : > "$STATE/modules"
     # repeat until nothing more unloads (a codec module only reaches refcnt 0 after the driver that holds it)
     local changed=1
     while [ $changed = 1 ]; do
         changed=0
         for m in "${MODULES[@]}"; do
             if [ -d /sys/module/$m ] && [ -f /sys/module/$m/refcnt ] && [ "$(cat /sys/module/$m/refcnt)" = 0 ]; then
-                modprobe -r "$m" 2>/dev/null && { echo "$m" >> "$STATE/modules"; changed=1; }
+                modprobe -r "$m" 2>/dev/null && { remember modules "$m"; changed=1; }
             fi
         done
     done

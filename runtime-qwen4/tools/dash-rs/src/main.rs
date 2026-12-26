@@ -492,19 +492,15 @@ fn contains(h: &[u8], n: &[u8]) -> bool {
     h.windows(n.len()).any(|w| w == n)
 }
 
-/// normalize_effort(): Qwen4-35B-A3B's template accepts off | low | high | xhigh. Returns true if the request changed.
+/// normalize_effort(): values the server maps itself pass unchanged, unknown ones become low. Returns true if the request changed.
 fn normalize_effort(req: &mut Map<String, Value>) -> bool {
     let Some(Value::String(effort)) = req.get("reasoning_effort") else { return false };
-    let e = effort.to_lowercase();
+    let e = effort.trim().to_lowercase();
     let out = match e.as_str() {
-        "off" | "low" | "high" | "xhigh" => {
-            if &e == effort { return false; }
-            match e.as_str() { "off" => "off", "low" => "low", "high" => "high", _ => "xhigh" }
-        }
-        "none" | "false" | "0" => "off",
-        "max" | "maximum" => "xhigh",
-        "medium" => "high",
-        "minimal" | "min" => "low",
+        // the server maps these onto its model's template itself
+        "none" | "off" | "disabled" | "false" | "no" | "max" | "maximum" | "xhigh" | "high" | "medium" | "default" | "normal"
+        | "low" | "minimal" | "min" => return false,
+        "0" => "off",
         _ => "low",
     };
     req.insert("reasoning_effort".into(), Value::from(out));
@@ -856,7 +852,7 @@ fn available_models() -> Value {
          "available": has("ps5lm/model/experts_exl3.pack") && has("ps5lm/model/ngram_bf16.bin") && has("ps5lm/build14/flash_decode")},
         {"id": "glm", "label": "GLM-5.3-Flash", "badge": "321B EXL3 · 256k",
          "desc": "321B MoE (18B active) · NVMe Streaming · Alternate Model Family",
-         "available": has("ps5lm/glm/glm2rl2.pack") && has("ps5lm/build-glm/glm_flash_decode")},
+         "available": (has("ps5lm/glm/glm2rl2.pack") || has("ps5lm/glm/glm205.pack")) && has("ps5lm/build-glm/glm_flash_decode")},
     ])
 }
 
@@ -1318,9 +1314,9 @@ mod tests {
 
     #[test]
     fn effort_matches_python() {
-        let cases = [("none", Some("off")), ("off", None), ("low", None), ("high", None), ("xhigh", None), ("HIGH", Some("high")),
-                     ("max", Some("xhigh")), ("maximum", Some("xhigh")), ("medium", Some("high")), ("minimal", Some("low")),
-                     ("min", Some("low")), ("default", Some("low")), ("weird", Some("low"))];
+        let cases = [("none", None), ("off", None), ("disabled", None), ("low", None), ("high", None), ("xhigh", None),
+                     ("max", None), ("HIGH", None), ("medium", None), ("minimal", None), ("default", None),
+                     ("0", Some("off")), ("weird", Some("low"))];
         for (e, want) in cases {
             let mut m = Map::new();
             m.insert("reasoning_effort".into(), Value::from(e));

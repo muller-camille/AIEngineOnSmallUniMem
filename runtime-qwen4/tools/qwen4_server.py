@@ -12,6 +12,7 @@ import os
 import queue
 import re
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -43,8 +44,15 @@ def _trim_heap():
             pass
 
 
+class EngineDead(RuntimeError):
+    pass
+
+
 class Engine:
+    EXIT_DELAY = 2.0   # seconds between the engine's death and ours: active and queued requests get their error first
+
     def __init__(self, a):
+        self.dead = False
         icd = [] if not a.vk_icd or not os.path.exists(a.vk_icd) else ["VK_ICD_FILENAMES=" + a.vk_icd]
         cmd = ["sudo", *icd, a.bin, "--serve", "--dir", a.pack_dir, "--shaders", a.shaders,
                "--prefix", a.pack, "--max-ctx", str(a.max_ctx)]
@@ -80,12 +88,36 @@ class Engine:
         self._pending = []
         self._closing = False
         self._busy = False
-        self._sched = threading.Thread(target=self._sched_loop, daemon=True)
+        self._sched = threading.Thread(target=self._sched_run, daemon=True)
         self._sched.start()
 
+    def _died(self, why="engine exited"):
+        """The engine is gone and this process cannot restart it: every request fails from here on, /health answers 503, and
+        the server exits non-zero so that a supervisor (systemd Restart=on-failure) brings both back."""
+        with self._cond:
+            if not self.dead:
+                self.dead = True
+                print(f"[qwen4_server] {why}: failing all requests, then stopping the server", flush=True)
+                threading.Timer(self.EXIT_DELAY, lambda: self._closing or os._exit(1)).start()
+        return EngineDead(f"{why}; the server is stopping")
+
+    def alive(self):
+        if self.p.poll() is not None:
+            self._died()
+        return not self.dead
+
     def _send(self, line):
-        self.p.stdin.write(line + "\n")
-        self.p.stdin.flush()
+        try:
+            self.p.stdin.write(line + "\n")
+            self.p.stdin.flush()
+        except (OSError, ValueError):
+            raise self._died() from None
+
+    def _readline(self):
+        line = self.p.stdout.readline()
+        if not line:
+            raise self._died()
+        return line
 
     def _record_done(self, st):
         self.last = st
@@ -121,7 +153,7 @@ class Engine:
         if req["vis_path"]:
             try:
                 self._send(f"V path={req['vis_path']}")
-                vresp = self.p.stdout.readline().strip()
+                vresp = self._readline().strip()
                 if not vresp.startswith("V "):
                     req["q"].put(("E", f"vision encode failed: {vresp}"))
                     return
@@ -138,10 +170,9 @@ class Engine:
         sent_cancel = False
         try:
             while True:
-                parts = self.p.stdout.readline().split()
+                parts = self._readline().split()
                 if not parts:
-                    req["q"].put(("E", "engine exited"))
-                    return
+                    continue
                 if parts[0] == "T":
                     if req["cancelled"]() and not sent_cancel:
                         self._send("X")
@@ -171,12 +202,9 @@ class Engine:
 
     def _drain_batch(self, active, free_q=None):
         while True:
-            parts = self.p.stdout.readline().split()
+            parts = self._readline().split()
             if not parts:
-                for s, r in list(active.items()):
-                    r["q"].put(("E", "engine exited"))
-                active.clear()
-                return
+                continue
             tag = parts[0]
             if tag == "BK":
                 return
@@ -260,8 +288,22 @@ class Engine:
     def _batch_eligible(self, req):
         return self.max_batch >= 2 and self.slot_ctx > 0 and not req["vis_path"] and len(req["ids"]) < self.slot_ctx
 
-    def _sched_loop(self):
+    def _sched_run(self):
         active = {}
+        try:
+            self._sched_loop(active)
+        except Exception as e:   # without this thread nothing is ever answered again
+            if not isinstance(e, EngineDead):
+                import traceback
+                traceback.print_exc()
+                e = self._died(f"scheduler failed ({type(e).__name__}: {e})")
+            with self._cond:
+                reqs = list(active.values()) + self._pending
+                self._pending = []
+            for r in reqs:
+                r["q"].put(("E", str(e)))
+
+    def _sched_loop(self, active):
         while True:
             with self._cond:
                 while not self._closing and not self._pending and not active:
@@ -294,7 +336,9 @@ class Engine:
                     self._busy = True
             if run_single:
                 with self.lock:
+                    active[0] = req   # an engine that dies under it fails it with the rest (_sched_run)
                     self._run_single(req)
+                    active.clear()
                 with self._cond:
                     self._busy = False
                 continue
@@ -353,6 +397,8 @@ class Engine:
         q = queue.Queue()
         req = {"ids": ids, "max_new": max_new, "sp": sp, "cancelled": cancelled, "vis_path": vis_path, "q": q}
         with self._cond:
+            if self.dead:
+                raise EngineDead("engine exited; the server is stopping")
             self._pending.append(req)
             self._cond.notify_all()
         last_done = 0
@@ -375,14 +421,16 @@ class Engine:
                     out_stats.update(item[1])
                 return
             elif tag == "E":
-                raise RuntimeError(item[1])
+                raise (EngineDead if self.dead else RuntimeError)(item[1])
 
     def info_nowait(self):
         if self._busy or not self.lock.acquire(blocking=False):
             return self.last_info
         try:
             self._send("I")
-            self.last_info = self.p.stdout.readline().strip()
+            self.last_info = self._readline().strip()
+            return self.last_info
+        except EngineDead:
             return self.last_info
         finally:
             self.lock.release()
@@ -498,8 +546,30 @@ class ChatTemplate:
         return "".join(out)
 
 
-def parse_tool_call_body(body):
-    """Parse Qwen4 XML (<function=name><parameter=k>v</parameter></function>) or JSON tool call body."""
+def _tool_props(tools):
+    """{tool name: its JSON schema properties}"""
+    out = {}
+    for t in tools or []:
+        fn = (t.get("function") or t) if isinstance(t, dict) else None
+        if isinstance(fn, dict) and isinstance(fn.get("parameters"), dict) and isinstance(fn["parameters"].get("properties"), dict):
+            out[fn.get("name")] = fn["parameters"]["properties"]
+    return out
+
+
+def _schema_types(p):
+    if not isinstance(p, dict):
+        return set()
+    t = p.get("type")
+    out = {t} if isinstance(t, str) else {x for x in t if isinstance(x, str)} if isinstance(t, list) else set()
+    for k in ("anyOf", "oneOf"):
+        for alt in p[k] if isinstance(p.get(k), list) else []:
+            out |= _schema_types(alt)
+    return out
+
+
+def parse_tool_call_body(body, props=None):
+    """Parse Qwen4 XML (<function=name><parameter=k>v</parameter></function>) or JSON tool call body.
+    props (_tool_props): a parameter the tool declares as a string stays the raw text ("1.10", "{...}", "true")."""
     s = body.strip()
     if not s:
         return None
@@ -527,7 +597,11 @@ def parse_tool_call_body(body):
             v = v[1:]
         if v.endswith("\n"):
             v = v[:-1]
-        if v in ("true", "false", "null") or (v and (v[0] in "{[0123456789-")):
+        types = _schema_types(((props or {}).get(name) or {}).get(k))
+        if "string" in types and types <= {"string", "null"}:
+            if v == "null" and "null" in types:
+                v = None
+        elif v in ("true", "false", "null") or (v and (v[0] in "{[0123456789-")):
             try:
                 v = json.loads(v)
             except Exception:
@@ -538,7 +612,8 @@ def parse_tool_call_body(body):
 
 class OutputParser:
     """Splits streamed text into reasoning_content (<think>...</think>), content, and tool_calls (<tool_call>...</tool_call>)."""
-    def __init__(self, start_in_think=False, parse_tools=False):
+    def __init__(self, start_in_think=False, parse_tools=False, props=None):
+        self.props = props
         self.mode = "think" if start_in_think else "content"
         self.parse_tools = parse_tools
         self.buf = ""
@@ -570,7 +645,7 @@ class OutputParser:
                 if idx != -1:
                     self.tc_buf += self.buf[:idx]
                     self.buf = self.buf[idx + 12:].lstrip("\n")
-                    parsed = parse_tool_call_body(self.tc_buf)
+                    parsed = parse_tool_call_body(self.tc_buf, self.props)
                     if parsed:
                         name, args_json = parsed
                         if not self.tc_announced:
@@ -624,7 +699,7 @@ class OutputParser:
         if self.mode == "tool":
             self.tc_buf += self.buf
             self.buf = ""
-            parsed = parse_tool_call_body(self.tc_buf)
+            parsed = parse_tool_call_body(self.tc_buf, self.props)
             if parsed:
                 name, args_json = parsed
                 if not self.tc_announced:
@@ -691,7 +766,7 @@ def _sanitize_sampling(body):
             return None
         try:
             fv = float(v)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise ValueError(f"invalid {k}: {v!r}")
         if not math.isfinite(fv):
             raise ValueError(f"{k} must be finite")
@@ -703,7 +778,7 @@ def _sanitize_sampling(body):
             return None
         try:
             iv = int(v)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise ValueError(f"invalid {k}: {v!r}")
         return max(lo, min(hi, iv))
 
@@ -907,9 +982,9 @@ def _extract_stops(body):
         return []
     if isinstance(raw, str):
         return [raw] if raw else []
-    if isinstance(raw, list):
-        return [str(s) for s in raw if isinstance(s, str) and s][:16]
-    return []
+    if not isinstance(raw, list) or not all(isinstance(s, str) for s in raw):
+        raise ValueError("stop must be a string or a list of strings")
+    return [s for s in raw if s][:16]
 
 
 class EncCache:
@@ -975,6 +1050,16 @@ class TurnStore:
         self.load()
 
     @staticmethod
+    def _call(name, args):
+        """[name, arguments]: arguments as an object, whether they come as one or as its JSON text"""
+        if isinstance(args, str):
+            try:
+                args = json.loads(args or "{}")
+            except ValueError:
+                pass
+        return [name, args or {}]
+
+    @staticmethod
     def _msg_text(m):
         c = m.get("content")
         if isinstance(c, str):
@@ -993,7 +1078,8 @@ class TurnStore:
             m = msgs[n]
             if not isinstance(m, dict) or m.get("role") != "assistant" or self._msg_text(m) != c["content"]:
                 continue
-            if [((tc.get("function") or tc).get("name")) for tc in (m.get("tool_calls") or [])] != c["calls"]:
+            fns = [tc.get("function") or tc for tc in (m.get("tool_calls") or [])]
+            if [self._call(f.get("name"), f.get("arguments")) for f in fns] != c["calls"]:   # an edited call is not what was generated
                 continue
             try:
                 upto = self.tpl.render(msgs[:n + 1], tools=tools, reasoning_effort=effort, add_generation_prompt=False)
@@ -1022,7 +1108,7 @@ class TurnStore:
             "gen": array.array("i", gen_ids),
             "n": n_msgs,
             "content": (content or "").strip(),
-            "calls": list(calls),
+            "calls": [self._call(*c) for c in calls],
         }
         with self.lock:
             self.turns.append(turn)
@@ -1123,6 +1209,15 @@ def make_handler(eng, tok, tpl, enc, turns):
             except (BrokenPipeError, ConnectionResetError, OSError):
                 return False
 
+        def _client_left(self):
+            """The client closed a request that has no stream to fail on. MSG_PEEK: a pipelined request stays in the socket."""
+            try:
+                return self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+            except (BlockingIOError, InterruptedError):
+                return False
+            except OSError:
+                return True
+
         def do_OPTIONS(self):
             self.send_response(204)
             self.send_header("Access-Control-Allow-Origin", "*")
@@ -1133,6 +1228,8 @@ def make_handler(eng, tok, tpl, enc, turns):
         def do_GET(self):
             p = self._route()
             if p == "/health":
+                if not eng.alive():
+                    return self._json(503, {"status": "error", "error": "engine exited"})
                 return self._json(200, {
                     "status": "ok",
                     "model": MODEL_NAME,
@@ -1160,7 +1257,7 @@ def make_handler(eng, tok, tpl, enc, turns):
         def do_HEAD(self):
             p = self._route()
             if p in ("/health", "/v1/models", "/metrics") or p.startswith("/v1/models/"):
-                self.send_response(200)
+                self.send_response(200 if p != "/health" or eng.alive() else 503)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
@@ -1180,6 +1277,8 @@ def make_handler(eng, tok, tpl, enc, turns):
             pending_ids = []
 
             def is_cancelled():
+                if not dropped[0] and not self._started and self._client_left():
+                    dropped[0] = True
                 return dropped[0] or stop_cancel[0]
 
             def _gen():
@@ -1267,6 +1366,7 @@ def make_handler(eng, tok, tpl, enc, turns):
                 ids = enc.encode(prompt)
                 if has_vis and has_media:
                     ids, vis_path = prepare_multimodal_inputs(msgs, tok, ids)
+                    self._vis_path = vis_path
             return prompt, ids, vis_path, tools, eff, prompt_from
 
         def _check_ctx_and_max(self, ids, raw_max, default_max=65536):
@@ -1300,6 +1400,7 @@ def make_handler(eng, tok, tpl, enc, turns):
 
         def do_POST(self):
             self._started = False
+            self._vis_path = None   # patch file of this request; the engine normally removes it once encoded
             p = self._route()
             body = None
             try:
@@ -1331,14 +1432,21 @@ def make_handler(eng, tok, tpl, enc, turns):
                     self._sse({"type": "error", "error": {"type": "invalid_request_error", "message": str(e)}}, "error")
                     return
                 return self._err(400, str(e), "invalid_request_error")
+            except (BrokenPipeError, ConnectionResetError):   # the client left before its answer
+                self.close_connection = True
             except Exception as e:
                 import traceback
                 traceback.print_exc()
                 if self._started:
                     self._sse({"type": "error", "error": {"type": "api_error", "message": f"{type(e).__name__}: {e}"}}, "error")
                     return
-                return self._err(500, f"{type(e).__name__}: {e}", "api_error")
+                return self._err(503 if isinstance(e, EngineDead) else 500, f"{type(e).__name__}: {e}", "api_error")
             finally:
+                if self._vis_path:   # refused, cancelled in the queue, count_tokens: nobody else will
+                    try:
+                        os.unlink(self._vis_path)
+                    except OSError:
+                        pass
                 body = None
                 _trim_heap()
 
@@ -1407,7 +1515,7 @@ def make_handler(eng, tok, tpl, enc, turns):
             dropped = [False]
             req_stats = {}
             start_think = prompt.rstrip().endswith("<think>")
-            splitter = OutputParser(start_in_think=start_think, parse_tools=bool(tools))
+            splitter = OutputParser(start_in_think=start_think, parse_tools=bool(tools), props=_tool_props(tools))
 
             def on_prog(done, total):
                 if stream and not dropped[0]:
@@ -1421,15 +1529,17 @@ def make_handler(eng, tok, tpl, enc, turns):
             if stream:
                 self._sse_start()
                 reas_chars = 0
-                content_parts, tc_names = [], []
+                content_parts, tc_seen = [], []
                 for delta in text_iter:
                     for field, val in splitter.feed(delta):
                         if field == "reasoning_content":
                             reas_chars += len(val)
                         elif field == "content":
                             content_parts.append(val)
-                        elif field == "tool_call" and "id" in val:
-                            tc_names.append(val["function"]["name"])
+                        elif "id" in val:
+                            tc_seen.append([val["function"]["name"], val["function"]["arguments"]])
+                        elif tc_seen:
+                            tc_seen[-1][1] += val["function"]["arguments"]
                         d_obj = {"tool_calls": [val]} if field == "tool_call" else {field: val}
                         if not self._sse({"id": cid, "object": "chat.completion.chunk", "created": created, "model": MODEL_NAME,
                                           "choices": [{"index": 0, "delta": d_obj, "finish_reason": None}]}):
@@ -1439,13 +1549,15 @@ def make_handler(eng, tok, tpl, enc, turns):
                         reas_chars += len(val)
                     elif field == "content":
                         content_parts.append(val)
-                    elif field == "tool_call" and "id" in val:
-                        tc_names.append(val["function"]["name"])
+                    elif "id" in val:
+                        tc_seen.append([val["function"]["name"], val["function"]["arguments"]])
+                    elif tc_seen:
+                        tc_seen[-1][1] += val["function"]["arguments"]
                     d_obj = {"tool_calls": [val]} if field == "tool_call" else {field: val}
                     self._sse({"id": cid, "object": "chat.completion.chunk", "created": created, "model": MODEL_NAME,
                                "choices": [{"index": 0, "delta": d_obj, "finish_reason": None}]})
                 if not dropped[0] and not stop_hit[0] and not vis_path and raw_gen_ids:
-                    turns.remember(prompt, ids, raw_gen_ids, len(msgs), "".join(content_parts), tc_names)
+                    turns.remember(prompt, ids, raw_gen_ids, len(msgs), "".join(content_parts), tc_seen)
                 fin = "tool_calls" if splitter.tc_idx > 0 else ("stop" if stop_hit[0] else req_stats.get("reason", "stop"))
                 self._sse({"id": cid, "object": "chat.completion.chunk", "created": created, "model": MODEL_NAME,
                            "choices": [{"index": 0, "delta": {}, "finish_reason": fin}]})
@@ -1468,7 +1580,7 @@ def make_handler(eng, tok, tpl, enc, turns):
                 else:
                     content.append(val)
             if not dropped[0] and not stop_hit[0] and not vis_path and raw_gen_ids:
-                turns.remember(prompt, ids, raw_gen_ids, len(msgs), "".join(content), [tc["function"]["name"] for tc in tcalls])
+                turns.remember(prompt, ids, raw_gen_ids, len(msgs), "".join(content), [(tc["function"]["name"], tc["function"]["arguments"]) for tc in tcalls])
             reas_toks = len(tok.encode("".join(reasoning), add_special_tokens=False).ids) if reasoning else 0
             msg = {"role": "assistant", "content": "".join(content) or (None if tcalls else "")}
             if reasoning:
@@ -1486,12 +1598,7 @@ def make_handler(eng, tok, tpl, enc, turns):
         def _handle_count_tokens(self, body):
             msgs, tools = _anthropic_to_messages(body)
             effort = _resolve_effort(body)
-            _, ids, vis_path, _, _, _ = self._prepare_chat_prompt(msgs, tools, effort, body.get("tool_choice"))
-            if vis_path:
-                try:
-                    os.unlink(vis_path)
-                except OSError:
-                    pass
+            _, ids, _, _, _, _ = self._prepare_chat_prompt(msgs, tools, effort, body.get("tool_choice"))
             return self._json(200, {"input_tokens": len(ids)})
 
         def _handle_anthropic(self, body):
@@ -1513,7 +1620,7 @@ def make_handler(eng, tok, tpl, enc, turns):
             dropped = [False]
             req_stats = {}
             start_think = prompt.rstrip().endswith("<think>")
-            splitter = OutputParser(start_in_think=start_think, parse_tools=bool(tools))
+            splitter = OutputParser(start_in_think=start_think, parse_tools=bool(tools), props=_tool_props(tools))
 
             def on_prog(done, total):
                 if stream and not dropped[0]:
@@ -1530,7 +1637,7 @@ def make_handler(eng, tok, tpl, enc, turns):
                 }}, "message_start")
                 ab = {"idx": -1, "kind": None}
                 reas_chars = 0
-                content_parts, tc_names = [], []
+                content_parts, tc_seen = [], []
 
                 def a_open(kind, blk=None):
                     if ab["kind"] == "thinking":
@@ -1558,7 +1665,7 @@ def make_handler(eng, tok, tpl, enc, turns):
                         return self._sse({"type": "content_block_delta", "index": ab["idx"], "delta": {"type": "text_delta", "text": val}}, "content_block_delta")
                     if field == "tool_call":
                         if "id" in val:
-                            tc_names.append(val["function"]["name"])
+                            tc_seen.append([val["function"]["name"], val["function"]["arguments"]])
                             tid = "toolu_" + uuid.uuid4().hex[:16]
                             ok = a_open("tool_use", {"type": "tool_use", "id": tid, "name": val["function"]["name"], "input": {}})
                             args_s = val["function"].get("arguments", "")
@@ -1566,6 +1673,8 @@ def make_handler(eng, tok, tpl, enc, turns):
                                 ok = self._sse({"type": "content_block_delta", "index": ab["idx"], "delta": {"type": "input_json_delta", "partial_json": args_s}}, "content_block_delta") and ok
                             return ok
                         args_s = val["function"].get("arguments", "")
+                        if tc_seen:
+                            tc_seen[-1][1] += args_s
                         if args_s and ab["kind"] == "tool_use":
                             return self._sse({"type": "content_block_delta", "index": ab["idx"], "delta": {"type": "input_json_delta", "partial_json": args_s}}, "content_block_delta")
                     return True
@@ -1577,7 +1686,7 @@ def make_handler(eng, tok, tpl, enc, turns):
                 for field, val in splitter.flush():
                     emit_ev(field, val)
                 if prefill is None and not dropped[0] and not stop_hit[0] and not vis_path and raw_gen_ids:
-                    turns.remember(prompt, ids, raw_gen_ids, len(msgs), "".join(content_parts), tc_names)
+                    turns.remember(prompt, ids, raw_gen_ids, len(msgs), "".join(content_parts), tc_seen)
                 if ab["idx"] < 0:
                     a_open("text")
                 a_open(None)
@@ -1611,7 +1720,7 @@ def make_handler(eng, tok, tpl, enc, turns):
             reas_str = "".join(reasoning)
             cont_str = "".join(content)
             if prefill is None and not dropped[0] and not stop_hit[0] and not vis_path and raw_gen_ids:
-                turns.remember(prompt, ids, raw_gen_ids, len(msgs), cont_str, [tc["name"] for tc in tcalls])
+                turns.remember(prompt, ids, raw_gen_ids, len(msgs), cont_str, [(tc["name"], tc["args"]) for tc in tcalls])
             reas_toks = len(tok.encode(reas_str, add_special_tokens=False).ids) if reas_str else 0
             blocks = []
             if reas_str:
@@ -1654,7 +1763,7 @@ def make_handler(eng, tok, tpl, enc, turns):
             dropped = [False]
             req_stats = {}
             start_think = prompt.rstrip().endswith("<think>")
-            splitter = OutputParser(start_in_think=start_think, parse_tools=bool(tools))
+            splitter = OutputParser(start_in_think=start_think, parse_tools=bool(tools), props=_tool_props(tools))
 
             def on_prog(done, total):
                 if stream and not dropped[0]:
@@ -1695,7 +1804,7 @@ def make_handler(eng, tok, tpl, enc, turns):
                             tcalls[-1]["args"] += val["function"].get("arguments", "")
                 cont_str = "".join(content)
                 if not dropped[0] and not stop_hit[0] and not vis_path and raw_gen_ids:
-                    turns.remember(prompt, ids, raw_gen_ids, len(msgs), cont_str, [tc["name"] for tc in tcalls])
+                    turns.remember(prompt, ids, raw_gen_ids, len(msgs), cont_str, [(tc["name"], tc["args"]) for tc in tcalls])
                 out_items = []
                 if cont_str or not tcalls:
                     self._sse({"type": "response.output_text.done", "item_id": mid, "output_index": 0, "content_index": 0, "text": cont_str}, "response.output_text.done")
@@ -1725,7 +1834,7 @@ def make_handler(eng, tok, tpl, enc, turns):
                     content.append(val)
             cont_str = "".join(content)
             if not dropped[0] and not stop_hit[0] and not vis_path and raw_gen_ids:
-                turns.remember(prompt, ids, raw_gen_ids, len(msgs), cont_str, [tc["name"] for tc in tcalls])
+                turns.remember(prompt, ids, raw_gen_ids, len(msgs), cont_str, [(tc["name"], tc["args"]) for tc in tcalls])
             reas_toks = len(tok.encode("".join(reasoning), add_special_tokens=False).ids) if reasoning else 0
             out_items = []
             if cont_str or not tcalls:

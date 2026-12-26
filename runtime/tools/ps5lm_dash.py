@@ -10,8 +10,8 @@ temperature (k10temp: CPU and GPU share the die), the NVMe temperature, memory, 
 (= the expert stream). The PS5's amdgpu has no busy/power/clock telemetry, so those NVIDIA cards were replaced.
 Serves the monitor + chat at /, raw JSON at /api/stats.
 
-The only change it makes to requests: reasoning_effort values the Qwen3.8 chat template rejects (it accepts only
-xhigh, medium, low) are mapped onto ones it accepts, and "none" turns thinking off. See normalize_effort().
+The only change it makes to requests: a reasoning_effort the server would refuse is replaced by one it knows (the
+server maps the others onto its model's template itself). See normalize_effort().
 
 Single file, Python standard library only. On the console (ps5lm-dash.service runs this):
   python3 ps5lm_dash.py --listen-host 0.0.0.0 --listen-port 8080 --upstream http://127.0.0.1:8081 \
@@ -59,7 +59,8 @@ HW = {}
 STATIC = {}
 UPSTREAM = {"ok": False, "model": None, "ctx": None}
 ENGINE = {}                               # parsed from vLLM's /metrics
-EFFORT_MAP = {"high": "xhigh", "max": "xhigh", "minimal": "low"}   # what the Qwen3.8 template accepts
+SERVER_EFFORTS = {"none", "off", "disabled", "false", "no", "max", "maximum", "xhigh", "high", "medium", "default", "normal",
+                  "low", "minimal", "min"}   # what ps5lm_server maps itself
 LAST_VIEW = [0.0]                         # when a browser last polled; sampling slows down when nobody watches
 ARGS = None
 
@@ -239,24 +240,14 @@ def check_metrics():
 
 
 def normalize_effort(req):
-    """Map reasoning_effort onto what the Qwen3.8 template accepts. Returns True if changed."""
+    """reasoning_effort: values the server maps itself pass unchanged, unknown ones become xhigh. Returns True if changed."""
     effort = req.get("reasoning_effort")
     if not isinstance(effort, str):
         return False
-    e = effort.lower()
-    kwargs = req.get("chat_template_kwargs")
-    kwargs = dict(kwargs) if isinstance(kwargs, dict) else {}
-    if e == "none":
-        req.pop("reasoning_effort")
-        kwargs["enable_thinking"] = False
-        req["chat_template_kwargs"] = kwargs
-        return True
-    if e in ("xhigh", "medium", "low"):
-        if e == effort:
-            return False
-        req["reasoning_effort"] = e
-        return True
-    req["reasoning_effort"] = EFFORT_MAP.get(e, "xhigh")
+    e = effort.strip().lower()
+    if e in SERVER_EFFORTS:
+        return False
+    req["reasoning_effort"] = "off" if e == "0" else "xhigh"
     return True
 
 
