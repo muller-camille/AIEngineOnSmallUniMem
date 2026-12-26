@@ -120,7 +120,9 @@ public:
         dev_reads_.assign(fds_.size(), 0);
 
         io_uring_params p{};
-        if (c.sqpoll_cpu >= 0) {
+        // IOPOLL without SQPOLL: with both, only the SQ thread polls completions and it stops once idle (window 15/16: reads
+        // never completed, gate timeouts); without SQPOLL every GETEVENTS enter (wait_cqe, get_events) polls the device
+        if (c.sqpoll_cpu >= 0 && !c.iopoll) {
             p.flags |= IORING_SETUP_SQPOLL | IORING_SETUP_SQ_AFF;
             p.sq_thread_cpu = uint32_t(c.sqpoll_cpu);
             p.sq_thread_idle = c.sqpoll_idle_ms;
@@ -269,6 +271,9 @@ public:
             int r = io_uring_wait_cqe(&ring_, &cqe);
             if (r < 0 && r != -EINTR) fail("io_uring_wait_cqe", -r);
         }
+        // IOPOLL: completions exist only once someone polls the device; peeking the CQ ring does not poll -> enter the
+        // kernel (GETEVENTS) before every peek (window 15: gate timeouts)
+        if (cfg_.iopoll && uint32_t(stats_.reads_issued - stats_.reads_completed)) io_uring_get_events(&ring_);
         io_uring_cqe* cqes[64];
         unsigned total_ready = 0, n;
         while ((n = io_uring_peek_batch_cqe(&ring_, cqes, 64)) > 0) {
