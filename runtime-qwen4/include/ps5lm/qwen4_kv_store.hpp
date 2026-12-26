@@ -14,6 +14,8 @@
 #include <unistd.h>
 #include <vector>
 
+#include "ps5lm/kv_block_io.hpp"
+
 namespace ps5lm::qwen4 {
 
 // 4-token block-paged NVMe KV spill pager for contexts beyond RAM-resident capacity (up to 1,048,576).
@@ -41,7 +43,8 @@ public:
     std::vector<uint32_t> slot_pin;
     std::vector<uint8_t> slot_ref;
     std::vector<uint32_t> free_slots;
-    std::vector<uint8_t> io_buf;
+    AlignedBuf io_buf;            // one record, 4 KiB aligned (fd may be O_DIRECT)
+    KvBlockIo io;                 // batched, coalesced record I/O; queues are empty between public calls
     uint32_t pin_epoch = 1;
     uint32_t clock_hand = 0;
     uint32_t n_evicted_live = 0;
@@ -51,6 +54,7 @@ public:
     ~KvSpillPager() { close(); }
 
     void close() {
+        io.discard();
         if (fd >= 0) { ::close(fd); fd = -1; }
         if (!path.empty()) { ::unlink(path.c_str()); path.clear(); }
         active = false;
@@ -72,16 +76,19 @@ public:
         qsa_layer_stride = uint64_t(res_ctx) * pos_bytes;
 
         path = spill_path;
-        fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        io.init(disk_stride);
+        fd = io.open_file(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (fd < 0) throw std::runtime_error("KvSpillPager: cannot open " + path);
-        io_buf.resize(disk_stride, 0);
+        io_buf.resize(disk_stride);
         reset();
         active = true;
-        std::fprintf(stderr, "[qwen4] NVMe KV spill active: %s (max_ctx=%u, resident=%u, %.1f KiB/4-tok blk)\n",
-                     path.c_str(), max_ctx, res_ctx, double(disk_stride) / 1024.0);
+        std::fprintf(stderr, "[qwen4] NVMe KV spill active: %s (max_ctx=%u, resident=%u, %.1f KiB/4-tok blk, io=%s%s)\n",
+                     path.c_str(), max_ctx, res_ctx, double(disk_stride) / 1024.0,
+                     io.using_uring() ? "uring" : "serial", io.direct ? "+direct" : "");
     }
 
     void reset() {
+        io.discard();
         blk_to_slot.assign(max_blocks, -1);
         slot_to_blk.assign(res_blocks, -1);
         blk_dirty.assign(res_blocks, 0);
@@ -121,42 +128,77 @@ public:
     }
 
     // Gather the 4-token record of the block in slot `s` from GPU -> io_buf (all layers).
-    void gather_slot(uint32_t s) {
+    void gather_slot(uint32_t s) { gather_slot(s, io_buf.data()); }
+    void gather_slot(uint32_t s, uint8_t* rec) const {
         const uint64_t off_in_layer = uint64_t(s) * blk_layer_bytes;
         for (uint32_t l = 0; l < 10u && l < n_layers; ++l)
-            std::memcpy(io_buf.data() + uint64_t(l) * blk_layer_bytes,
+            std::memcpy(rec + uint64_t(l) * blk_layer_bytes,
                         qsa_base + uint64_t(l) * qsa_layer_stride + off_in_layer, blk_layer_bytes);
         if (n_layers > 10u && mtp_base)
-            std::memcpy(io_buf.data() + 10ull * blk_layer_bytes, mtp_base + off_in_layer, blk_layer_bytes);
+            std::memcpy(rec + 10ull * blk_layer_bytes, mtp_base + off_in_layer, blk_layer_bytes);
     }
-    // Scatter io_buf -> GPU for the block now in slot `s` (all layers).
-    void scatter_slot(uint32_t s) {
+    // Scatter a record -> GPU for the block now in slot `s` (all layers).
+    void scatter_slot(uint32_t s, const uint8_t* rec) const {
         const uint64_t off_in_layer = uint64_t(s) * blk_layer_bytes;
         for (uint32_t l = 0; l < 10u && l < n_layers; ++l)
             std::memcpy(qsa_base + uint64_t(l) * qsa_layer_stride + off_in_layer,
-                        io_buf.data() + uint64_t(l) * blk_layer_bytes, blk_layer_bytes);
+                        rec + uint64_t(l) * blk_layer_bytes, blk_layer_bytes);
         if (n_layers > 10u && mtp_base)
-            std::memcpy(mtp_base + off_in_layer, io_buf.data() + 10ull * blk_layer_bytes, blk_layer_bytes);
+            std::memcpy(mtp_base + off_in_layer, rec + 10ull * blk_layer_bytes, blk_layer_bytes);
     }
 
+    // Queue the write-back of an evicted slot. The record is copied out now, so the slot can be reused at once.
     void flush_slot(uint32_t s) {
         int32_t b = slot_to_blk[s];
         if (b < 0 || !blk_dirty[s]) return;
-        gather_slot(s);
-        ssize_t w = ::pwrite(fd, io_buf.data(), disk_stride, off_t(uint64_t(b) * disk_stride));
-        if (w != ssize_t(disk_stride)) throw std::runtime_error("KvSpillPager: pwrite failed");
+        if (io.writes_full()) {
+            try { io.write_queued(fd); } catch (...) { undo_io(); throw; }
+        }
+        gather_slot(s, io.queue_write(uint32_t(b)));
         blk_dirty[s] = 0;
         blk_flushed[b] = 1;
         ++stat_evicts;
     }
 
+    // Queue the read of block b into slot s (already mapped and pinned by alloc_slot). Every public entry point ends
+    // with drain(), so the GPU never sees a mapped slot whose data has not arrived.
     void load_block_into_slot(uint32_t b, uint32_t s) {
-        ssize_t r = ::pread(fd, io_buf.data(), disk_stride, off_t(uint64_t(b) * disk_stride));
-        if (r != ssize_t(disk_stride)) throw std::runtime_error("KvSpillPager: pread failed");
-        scatter_slot(s);
+        io.queue_read(b, s);
         blk_dirty[s] = 0;
         if (n_evicted_live > 0) --n_evicted_live;
         ++stat_loads;
+    }
+
+    // Finish all queued I/O: write-backs first (a queued read may want a block evicted in the same call), then reads.
+    void drain() {
+        if (io.idle()) return;
+        try {
+            io.write_queued(fd);
+            io.read_queued(fd, [this](uint32_t, uint32_t s, const uint8_t* rec) { scatter_slot(s, rec); });
+        } catch (...) {
+            undo_io();
+            throw;
+        }
+    }
+
+    // After an I/O error: unmap blocks that did not arrive and forget copies that were not written. A missing block is
+    // skipped by the shader; a mapped slot holding another block's data would be silently wrong.
+    void undo_io() {
+        io.for_each_pending_read([this](uint32_t b, uint32_t s) {
+            blk_to_slot[b] = -1;
+            slot_to_blk[s] = -1;
+            kv_map[b] = 0xFFFFFFFFu;
+            blk_dirty[s] = 0;
+            slot_pin[s] = 0;
+            slot_ref[s] = 0;
+            free_slots.push_back(s);
+            ++n_evicted_live;
+        });
+        io.for_each_pending_write([this](uint32_t b) {
+            blk_flushed[b] = 0;
+            if (blk_to_slot[b] < 0 && n_evicted_live > 0) --n_evicted_live;
+        });
+        io.discard();
     }
 
     inline void touch_pin(int32_t s) { slot_pin[s] = pin_epoch; slot_ref[s] = 1; }
@@ -189,6 +231,7 @@ public:
             touch_pin(int32_t(s));
             return s;
         }
+        drain();  // blocks already mapped by this call must hold their data before anyone catches this
         throw std::runtime_error("KvSpillPager: no unpinned slot available");
     }
 
@@ -211,6 +254,7 @@ public:
                 blk_dirty[ns] = 1;
             }
         }
+        drain();
     }
 
     // Batched decode: pin and allocate write blocks for multiple independent logical blocks in one epoch.
@@ -233,6 +277,7 @@ public:
                 blk_dirty[ns] = 1;
             }
         }
+        drain();
     }
 
     void ensure_selected_tokens(const uint32_t* sel, uint32_t write_pos) {
@@ -269,6 +314,7 @@ public:
                 load_block_into_slot(b, s);
             }
         }
+        drain();
     }
 
     // Chunk-union variant: pin/load the distinct blocks marked in the GPU bitmap (per prefill layer).
@@ -293,6 +339,7 @@ public:
                 // never-flushed (unwritten) blocks stay kv_map-invalid; the QSA guard skips them
             }
         }
+        drain();
     }
 
     // Batched decode: pin all write blocks + selected blocks (and dense prefix if pos <= 2051) across nb slots in one epoch.
@@ -363,6 +410,7 @@ public:
                 }
             }
         }
+        drain();
     }
 
     // Slot-offset prefill chunk union load: pins chunk write blocks [pos0..pos0+csz-1],
@@ -418,6 +466,27 @@ public:
                 }
             }
         }
+        drain();
+    }
+
+    // Map blocks [0, n_blk) of a saved conversation (same record layout and offsets as spill.bin) after reset().
+    // The newest blocks fill the RAM window; older ones are cloned into spill.bin inside the kernel (a reflink on
+    // btrfs/XFS: no data moves) and load when selected.
+    void adopt_file(int src_fd, uint32_t n_blk) {
+        if (!active || n_blk > max_blocks) throw std::runtime_error("KvSpillPager: bad restore size");
+        const uint32_t n_cold = n_blk > res_blocks ? n_blk - res_blocks : 0u;
+        if (n_cold > 0) {
+            io.clone_range(src_fd, fd, n_cold);
+            std::fill(blk_flushed.begin(), blk_flushed.begin() + n_cold, uint8_t(1));
+            n_evicted_live += n_cold;
+        }
+        for (uint32_t b = n_cold; b < n_blk; ++b) {
+            const uint32_t s = alloc_slot(b);
+            io.queue_read(b, s);
+            blk_dirty[s] = 1;  // spill.bin has no copy of this block yet
+        }
+        io.read_queued(src_fd, [this](uint32_t, uint32_t s, const uint8_t* rec) { scatter_slot(s, rec); });
+        ++pin_epoch;
     }
 };
 
@@ -708,31 +777,31 @@ public:
         if (!pg || ck > s.toks.size()) return 0;
         try {
             const uint32_t n_blk = (ck + 3u) / 4u;
-            int fd = ::open((s.dir + "/kv.bin").c_str(), O_RDONLY | O_CLOEXEC);
-            if (fd < 0) return 0;
-            for (uint32_t b = 0; b < n_blk; ++b) {
-                if (::pread(fd, pg->io_buf.data(), pg->disk_stride, off_t(uint64_t(b) * pg->disk_stride)) != ssize_t(pg->disk_stride)) { ::close(fd); return 0; }
-                int32_t sl = int32_t(pg->alloc_slot(b));
-                pg->scatter_slot(uint32_t(sl));
-                pg->blk_dirty[uint32_t(sl)] = 1;   // flush on eviction: the spill.bin copy is another conversation's
-                pg->blk_flushed[b] = 1;
+            {
+                const int fd = pg->io.open_file(s.dir + "/kv.bin", O_RDONLY | O_CLOEXEC, 0);
+                if (fd < 0) return 0;
+                try { pg->adopt_file(fd, n_blk); } catch (...) { ::close(fd); throw; }
+                ::close(fd);
             }
-            ::close(fd);
             if (e.idx_pk && e.n_qsa_layers > 0) {
                 const uint64_t pk_rec = uint64_t(e.n_qsa_layers) * 132ull;
-                const uint32_t n_full = ck / 4u;
+                const uint32_t n_full = ck / 4u, batch = 1024u;
                 int pfd = ::open((s.dir + "/pk.bin").c_str(), O_RDONLY | O_CLOEXEC);
-                if (pfd < 0) return 0;
-                std::vector<uint8_t> pk_tmp(pk_rec);
-                for (uint32_t b = 0; b < n_full; ++b) {
-                    if (::pread(pfd, pk_tmp.data(), pk_rec, off_t(uint64_t(b) * pk_rec)) != ssize_t(pk_rec)) { ::close(pfd); return 0; }
-                    for (uint32_t ly = 0; ly < e.n_qsa_layers; ++ly)
-                        std::memcpy(e.idx_pk + uint64_t(ly) * e.idx_pk_layer_stride + uint64_t(b) * 132ull, pk_tmp.data() + uint64_t(ly) * 132ull, 132ull);
+                if (pfd < 0) throw std::runtime_error("no pk.bin");
+                std::vector<uint8_t> pk_tmp(pk_rec * batch);
+                for (uint32_t b0 = 0; b0 < n_full; b0 += batch) {
+                    const uint32_t cnt = std::min(batch, n_full - b0);
+                    const ssize_t want = ssize_t(pk_rec * cnt);
+                    if (::pread(pfd, pk_tmp.data(), size_t(want), off_t(uint64_t(b0) * pk_rec)) != want) { ::close(pfd); throw std::runtime_error("pk.bin is short"); }
+                    for (uint32_t i = 0; i < cnt; ++i)
+                        for (uint32_t ly = 0; ly < e.n_qsa_layers; ++ly)
+                            std::memcpy(e.idx_pk + uint64_t(ly) * e.idx_pk_layer_stride + uint64_t(b0 + i) * 132ull,
+                                        pk_tmp.data() + uint64_t(i) * pk_rec + uint64_t(ly) * 132ull, 132ull);
                 }
                 ::close(pfd);
             }
             int rfd = ::open((s.dir + "/rs." + std::to_string(ck)).c_str(), O_RDONLY | O_CLOEXEC);
-            if (rfd < 0) return 0;
+            if (rfd < 0) throw std::runtime_error("no rs checkpoint");
             if (e.gdn_S) read_all(rfd, const_cast<uint8_t*>(e.gdn_S), e.gdn_S_sz);
             if (e.gdn_conv) read_all(rfd, const_cast<uint8_t*>(e.gdn_conv), e.gdn_conv_sz);
             if (e.ple_conv) read_all(rfd, const_cast<uint8_t*>(e.ple_conv), e.ple_conv_sz);
@@ -752,7 +821,11 @@ public:
             s.bytes = dir_bytes(s.dir);
             bound = idx;
             return ck;
-        } catch (...) { return 0; }
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "[qwen4] kv-store: restore of %s at %u failed: %s\n", s.dir.c_str(), ck, ex.what());
+            pg->reset();
+            return 0;
+        }
     }
     uint32_t s_max_ctx() const { return (uint32_t)(1u << 20); }
 };

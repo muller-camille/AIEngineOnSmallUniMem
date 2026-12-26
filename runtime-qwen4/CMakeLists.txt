@@ -34,6 +34,16 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   find_package(PkgConfig REQUIRED)
   pkg_check_modules(URING REQUIRED IMPORTED_TARGET liburing>=2.4)
   find_package(Threads REQUIRED)
+
+  add_executable(test_kv_store tests/test_kv_store.cpp)
+  target_link_libraries(test_kv_store PRIVATE ps5lm_core PkgConfig::URING)
+  add_test(NAME kv_store COMMAND test_kv_store)
+  add_test(NAME kv_store_serial COMMAND test_kv_store)
+  set_tests_properties(kv_store_serial PROPERTIES ENVIRONMENT "QWEN4_KV_IO=serial")
+
+  add_executable(kv_store_bench tests/kv_store_bench.cpp)
+  target_link_libraries(kv_store_bench PRIVATE ps5lm_core PkgConfig::URING)
+
   find_package(Vulkan)
   find_program(GLSLC glslc)
 

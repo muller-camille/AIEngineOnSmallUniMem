@@ -521,6 +521,8 @@ public:
             const auto& t = sess.ss[idx].toks;
             emb.hist[0] = (r >= 2) ? t[r - 2] : 0u;
             emb.hist[1] = (r >= 1) ? t[r - 1] : 0u;
+        } else {
+            reset();  // a failed restore may have written part of the recurrent state
         }
         return r;
     }

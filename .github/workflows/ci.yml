@@ -41,5 +41,10 @@ jobs:
         run: |
           cmake -S runtime -B build/ps5 -G Ninja -DCMAKE_CXX_COMPILER=g++-14 -DPS5LM_BUILD_BENCH=OFF
           cmake --build build/ps5 --target flash_decode
+      - name: Qwen4 engine portable tests (slot cache, quant, KV pager and session store)
+        run: |
+          cmake -S runtime-qwen4 -B build/qwen4 -G Ninja -DCMAKE_CXX_COMPILER=g++-14 -DPS5LM_NATIVE=OFF
+          cmake --build build/qwen4 --target test_slot_cache test_quant test_kv_store
+          ctest --test-dir build/qwen4 --output-on-failure
       - name: Shell scripts
         run: shellcheck -S error scripts/*.sh scripts/console/*.sh ps5/appliance/*.sh

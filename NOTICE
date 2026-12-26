@@ -15,6 +15,10 @@ runtime/tools/s17/fetch_pack_exl3.py
   Independent implementations of the EXL3 weight format (trellis decode, codebook, Hadamard rotation) as defined by
   exllamav3 (https://github.com/turboderp-org/exllamav3), MIT License. No exllamav3 source code is included.
 
+runtime-qwen4/include/ps5lm/kv_block_io.hpp
+  Independent implementation of ideas from HorizonKV (https://github.com/ashhart/HKV), Copyright (c) 2026 Ash Hart,
+  MIT License. No HorizonKV source code is included.
+
 scripts/console/s28/s28_mce_ro.c, scripts/console/s31/ps5lowmem.c
   Linux kernel modules, GPL-2.0.
 
